@@ -6,7 +6,7 @@
 //! in the timing run every submission is waited for, so CPU and GPU never
 //! overlap there.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -23,7 +23,7 @@ use crate::askwhy::{Ask, Who};
 use crate::hostmem::Pool;
 
 mod list_buffers;
-mod mip_batch;
+pub(crate) mod mip_batch;
 use list_buffers::ListBuffers;
 
 /// Resource states without the console's own bits (compression hints from
@@ -1030,14 +1030,19 @@ pub(crate) fn long_ago(moment: u64, ms: u64, frames: u64) -> bool {
 }
 
 /// Available physical RAM on the host in bytes, from `GlobalMemoryStatusEx`.
-pub(crate) fn available_physical_ram() -> Option<u64> {
+pub fn available_physical_ram() -> Option<u64> {
+    memory_headroom().map(|(physical, _)| physical)
+}
+
+/// Available physical RAM and remaining commit available to this process.
+pub(crate) fn memory_headroom() -> Option<(u64, u64)> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     // SAFETY: plain data the call fills in.
     let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
     // SAFETY: a sized structure.
     let ok = unsafe { GlobalMemoryStatusEx(&mut m) } != 0;
-    ok.then_some(m.ullAvailPhys)
+    ok.then_some((m.ullAvailPhys, m.ullAvailPageFile))
 }
 
 /// Effective idle timeout (in milliseconds) for system-RAM caches (loose
@@ -2695,6 +2700,9 @@ pub(crate) struct HostList {
     /// texture the list names alive until it is reset, even if the title
     /// releases the resource first.
     named: Mutex<FastMap<usize, Named>>,
+    // VODKA 6ccc959, specialized to a single read class. Named retains the
+    // Arc while this pointer can be hit. Any write invalidates its slot.
+    last_reads: [std::sync::atomic::AtomicUsize; 16],
     /// The layouts the list's title barriers leave their textures in, in
     /// recorded order: host copy, subresource range, host layout. Applied
     /// to the textures when the list is submitted
@@ -3487,6 +3495,24 @@ const SCRATCH_FIRST: u64 = 256 << 10;
 /// The most bytes of chunks kept while no list holds them.
 const SPARE_MOST: u64 = 128 << 20;
 
+// MiniXS v2.1.2 / LarpCity #2776. Table lists are read as raw words.
+// A constant buffer following one must start on a 256-byte boundary again.
+fn scratch_span<const ALIGN: u64>(used: u64, len: u64) -> std::ops::Range<u64> {
+    let start = used.next_multiple_of(ALIGN);
+    start..start + len
+}
+
+#[cfg(test)]
+#[test]
+fn raw_tables_pack_without_misaligning_constant_buffers() {
+    let first = scratch_span::<4>(0, 4);
+    let next = scratch_span::<4>(first.end, 12);
+    assert_eq!(next, 4..16);
+    assert_eq!(scratch_span::<256>(next.end, 256), 256..512);
+    assert_eq!(scratch_span::<4>(SCRATCH_FIRST - 4, 4).end, SCRATCH_FIRST);
+    assert!(scratch_span::<256>(SCRATCH_FIRST - 4, 256).end > SCRATCH_FIRST);
+}
+
 // Lists share their scratch chunks: a list takes a chunk when it first
 // needs one, a small one first, and gives all of them back when it is
 // reset or dropped, for the next list ([`SPARE`]). A list that kept every
@@ -3528,39 +3554,59 @@ fn scratch_buffer(host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     host.upload_buffer(Pool::Bind, size)
 }
 
-/// Things of some sizes that nothing holds now, kept for whoever next asks
-/// for one of the same size.
+// Adapted from skuza-oss/vodka v0.7.0, Altroo #909 (GPL-3.0).
+/// The two sizes handed out by HostList::scratch_at share one byte limit.
+/// Keep the most recently returned chunk of each size at the end of its stack.
 struct Spare<T> {
-    kept: Vec<(T, u64)>,
+    first: Vec<T>,
+    full: Vec<T>,
     bytes: u64,
 }
 
 impl<T> Spare<T> {
-    const fn new() -> Self {
-        Spare { kept: Vec::new(), bytes: 0 }
-    }
-
-    /// A kept thing of `size` bytes, the one given last.
-    fn take(&mut self, size: u64) -> Option<T> {
-        let at = self.kept.iter().rposition(|(_, s)| *s == size)?;
-        self.bytes -= size;
-        Some(self.kept.remove(at).0)
-    }
-
-    /// Keeps `thing` (`size` bytes) unless that takes the kept bytes past
-    /// `most`: then it comes back.
-    fn give(&mut self, thing: T, size: u64, most: u64) -> Option<T> {
-        if self.bytes + size > most {
-            return Some(thing);
+    fn new() -> Self {
+        // Reserve just the slots, before taking the pool lock. Even when all
+        // 128 MiB is one size, returning a chunk never has to grow a stack.
+        Spare {
+            first: Vec::with_capacity((SPARE_MOST / SCRATCH_FIRST) as usize),
+            full: Vec::with_capacity((SPARE_MOST / SCRATCH_CHUNK) as usize),
+            bytes: 0,
         }
-        self.bytes += size;
-        self.kept.push((thing, size));
-        None
+    }
+
+    fn take(&mut self, size: u64) -> Option<T> {
+        let chunk = match size {
+            SCRATCH_FIRST => self.first.pop()?,
+            SCRATCH_CHUNK => self.full.pop()?,
+            _ => return None,
+        };
+        self.bytes -= size;
+        Some(chunk)
+    }
+
+    /// Admit chunks in return order. Leave the rest in the caller's vector
+    /// so their resources can be freed after unlocking the pool.
+    fn give(&mut self, chunks: &mut Vec<(T, u64)>) {
+        let kept = chunks.extract_if(.., |&mut (_, size)| {
+            if !matches!(size, SCRATCH_FIRST | SCRATCH_CHUNK) || size > SPARE_MOST - self.bytes {
+                return false;
+            }
+            self.bytes += size;
+            true
+        });
+        for (chunk, size) in kept {
+            if size == SCRATCH_FIRST {
+                self.first.push(chunk);
+            } else {
+                self.full.push(chunk);
+            }
+        }
     }
 }
 
 /// Scratch chunks no list holds.
-static SPARE: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
+static SPARE: std::sync::LazyLock<Mutex<Spare<Chunk>>> =
+    std::sync::LazyLock::new(|| Mutex::new(Spare::new()));
 
 /// A scratch chunk of `size` bytes: one kept ([`SPARE`]) or a new one.
 fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
@@ -3594,28 +3640,160 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
 /// or dropped): kept for the next list, or freed past [`SPARE_MOST`] and
 /// without the pool.
 fn give_chunks(chunks: &mut Vec<(Chunk, u64)>) {
-    if chunks.is_empty() {
-        return;
+    if !chunks.is_empty() {
+        give_chunks_to(chunks, &SPARE, &ALIVE);
     }
-    let mut freed = Vec::new();
+}
+
+fn give_chunks_to<T>(chunks: &mut Vec<(T, u64)>, pool: &Mutex<Spare<T>>, alive: &[AtomicU64; 8]) {
     {
-        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        for (chunk, size) in chunks.drain(..) {
-            match spare.give(chunk, size, SPARE_MOST) {
-                None => {
-                    ALIVE[3].fetch_add(1, Ordering::Relaxed);
-                    ALIVE[4].fetch_add(size, Ordering::Relaxed);
-                }
-                Some(chunk) => {
-                    ALIVE[1].fetch_sub(1, Ordering::Relaxed);
-                    ALIVE[2].fetch_sub(size, Ordering::Relaxed);
-                    freed.push(chunk);
+        let mut spare = pool.lock().unwrap_or_else(|e| e.into_inner());
+        let (count, bytes) = (chunks.len(), spare.bytes);
+        spare.give(chunks);
+        if chunks.len() != count {
+            alive[3].fetch_add((count - chunks.len()) as u64, Ordering::Relaxed);
+            alive[4].fetch_add(spare.bytes - bytes, Ordering::Relaxed);
+        }
+    }
+    if !chunks.is_empty() {
+        alive[1].fetch_sub(chunks.len() as u64, Ordering::Relaxed);
+        // Match the atomic counter's wrapping arithmetic even for rejected sizes.
+        let released = chunks.iter().fold(0u64, |sum, c| sum.wrapping_add(c.1));
+        alive[2].fetch_sub(released, Ordering::Relaxed);
+    }
+    // Drop rejected resources outside the pool lock. Keep at most four
+    // empty slots per list (160 bytes on x64) for the next recording.
+    if chunks.capacity() > 4 {
+        *chunks = Vec::new();
+    } else {
+        chunks.clear();
+    }
+}
+
+#[cfg(test)]
+mod scratch_pool_tests {
+    use super::*;
+
+    #[test]
+    fn takes_the_last_returned_chunk_of_the_requested_size() {
+        let mut pool = Spare::new();
+        let mut chunks = vec![(1, SCRATCH_FIRST), (2, SCRATCH_CHUNK)];
+        pool.give(&mut chunks);
+        assert!(chunks.is_empty());
+        chunks.extend([(3, SCRATCH_FIRST), (4, SCRATCH_CHUNK)]);
+        pool.give(&mut chunks);
+        assert!(chunks.is_empty());
+        assert_eq!(pool.take(SCRATCH_FIRST), Some(3));
+        assert_eq!(pool.take(SCRATCH_FIRST), Some(1));
+        assert_eq!(pool.take(SCRATCH_FIRST), None);
+        assert_eq!(pool.bytes, 2 * SCRATCH_CHUNK);
+        assert_eq!(pool.take(SCRATCH_CHUNK), Some(4));
+        assert_eq!(pool.take(SCRATCH_CHUNK), Some(2));
+        assert_eq!(pool.bytes, 0);
+    }
+
+    #[test]
+    fn both_sizes_share_the_limit_and_a_smaller_chunk_can_still_fit() {
+        let mut pool = Spare::new();
+        let count = ((SPARE_MOST - SCRATCH_FIRST) / SCRATCH_FIRST) as usize;
+        pool.give(&mut vec![(0, SCRATCH_FIRST); count]);
+        let mut chunks = vec![(1, SCRATCH_CHUNK), (2, SCRATCH_FIRST), (3, SCRATCH_FIRST)];
+        pool.give(&mut chunks);
+        assert_eq!(chunks, [(1, SCRATCH_CHUNK), (3, SCRATCH_FIRST)]);
+        assert_eq!(pool.bytes, SPARE_MOST);
+        assert_eq!(pool.take(SCRATCH_CHUNK), None);
+        assert_eq!(pool.take(SCRATCH_FIRST), Some(2));
+        assert_eq!(pool.bytes, SPARE_MOST - SCRATCH_FIRST);
+    }
+
+    #[test]
+    fn unsupported_sizes_never_enter_the_pool_or_overflow_return_accounting() {
+        let pool = Mutex::new(Spare::new());
+        let alive = [const { AtomicU64::new(0) }; 8];
+        let mut chunks = vec![(0, u64::MAX), (1, 1), (2, SCRATCH_FIRST)];
+        for &(_, bytes) in &chunks {
+            alive[1].fetch_add(1, Ordering::Relaxed);
+            alive[2].fetch_add(bytes, Ordering::Relaxed);
+        }
+        give_chunks_to(&mut chunks, &pool, &alive);
+        assert!(chunks.is_empty());
+        assert_eq!(alive[1].load(Ordering::Relaxed), 1);
+        assert_eq!(alive[2].load(Ordering::Relaxed), SCRATCH_FIRST);
+        let mut spare = pool.lock().unwrap();
+        assert_eq!(spare.bytes, SCRATCH_FIRST);
+        assert_eq!(spare.take(SCRATCH_FIRST), Some(2));
+        assert_eq!(spare.bytes, 0);
+    }
+
+    #[test]
+    fn successive_resets_reuse_slots_and_count_only_admitted_chunks() {
+        let pool = Mutex::new(Spare::new());
+        let alive = [const { AtomicU64::new(0) }; 8];
+        let full = SPARE_MOST / SCRATCH_CHUNK;
+        let mut chunks = Vec::with_capacity(4);
+        let slots = chunks.as_ptr();
+        alive[1].store(full + 2, Ordering::Relaxed);
+        alive[2].store(SPARE_MOST + 2 * SCRATCH_FIRST, Ordering::Relaxed);
+        for n in 0..full - 1 {
+            chunks.push((n, SCRATCH_CHUNK));
+            give_chunks_to(&mut chunks, &pool, &alive);
+            assert!(chunks.is_empty());
+            assert_eq!(chunks.as_ptr(), slots);
+        }
+        // A small return rules out the next full chunk, but leaves space for another small one.
+        chunks.extend([(full, SCRATCH_FIRST), (full + 1, SCRATCH_CHUNK), (full + 2, SCRATCH_FIRST)]);
+        give_chunks_to(&mut chunks, &pool, &alive);
+        assert!(chunks.is_empty());
+        assert_eq!(chunks.as_ptr(), slots);
+        let kept = SPARE_MOST - SCRATCH_CHUNK + 2 * SCRATCH_FIRST;
+        for (i, expected) in [(1, full + 1), (2, kept), (3, full + 1), (4, kept)] {
+            assert_eq!(alive[i].load(Ordering::Relaxed), expected);
+        }
+        let mut spare = pool.lock().unwrap();
+        assert_eq!(spare.bytes, kept);
+        assert_eq!(spare.take(SCRATCH_CHUNK), Some(full - 2));
+        assert_eq!(spare.take(SCRATCH_FIRST), Some(full + 2));
+        assert_eq!(spare.take(SCRATCH_FIRST), Some(full));
+    }
+
+    #[test]
+    fn reset_reuses_small_slot_arrays_and_drops_rejections_after_unlocking() {
+        use std::sync::{Arc, Weak};
+
+        struct Probe(Weak<Mutex<Spare<Probe>>>);
+
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                if let Some(pool) = self.0.upgrade() {
+                    assert!(pool.try_lock().is_ok());
                 }
             }
         }
+
+        let pool = Arc::new(Mutex::new(Spare::new()));
+        let alive = [const { AtomicU64::new(0) }; 8];
+        let full = SPARE_MOST / SCRATCH_CHUNK;
+        let mut chunks: Vec<_> = (0..=full).map(|_| (Probe(Arc::downgrade(&pool)), SCRATCH_CHUNK)).collect();
+        alive[1].store(full + 1, Ordering::Relaxed);
+        alive[2].store(SPARE_MOST + SCRATCH_CHUNK, Ordering::Relaxed);
+        let mut first = vec![chunks.pop().unwrap()];
+        give_chunks_to(&mut first, &pool, &alive);
+        assert!(first.is_empty());
+        assert_eq!(alive[4].load(Ordering::Relaxed), SCRATCH_CHUNK);
+        give_chunks_to(&mut chunks, &pool, &alive);
+        assert_eq!(chunks.capacity(), 0);
+        let mut small = Vec::with_capacity(4);
+        small.push((Probe(Arc::downgrade(&pool)), SCRATCH_FIRST));
+        alive[1].fetch_add(1, Ordering::Relaxed);
+        alive[2].fetch_add(SCRATCH_FIRST, Ordering::Relaxed);
+        give_chunks_to(&mut small, &pool, &alive);
+        assert!(small.is_empty());
+        assert_eq!(small.capacity(), 4);
+        assert_eq!(Arc::weak_count(&pool), full as usize);
+        for (i, expected) in [(1, full), (2, SPARE_MOST), (3, full), (4, SPARE_MOST)] {
+            assert_eq!(alive[i].load(Ordering::Relaxed), expected);
+        }
     }
-    // Freed outside the lock.
-    drop(freed);
 }
 
 /// What the host keeps for copies in the card's own memory
@@ -7139,6 +7317,7 @@ impl Host {
                 held_lately: Default::default(),
                 scratch: Mutex::default(),
                 named: Mutex::default(),
+                last_reads: Default::default(),
                 entries: Mutex::default(),
                 away: Mutex::default(),
                 has_away: std::sync::atomic::AtomicBool::new(false),
@@ -8004,11 +8183,17 @@ impl Host {
             self.card_sent(crate::queues::GRAPHICS);
         }
         // Until this submission has finished (it is counted started).
+        // Keep tiled uploads and output range leases through this submission.
+        let mut uploads = Vec::new();
+        let mut gpu = Vec::new();
         for op in ops {
-            if let Op::Upload { buffer, .. } = op {
-                retire(buffer);
+            match op {
+                Op::Upload { buffer, .. } => uploads.push(buffer),
+                Op::GpuUpload { prepared, .. } => gpu.push(prepared),
+                _ => {}
             }
         }
+        if !uploads.is_empty() || !gpu.is_empty() { retire((uploads, gpu)); }
         to(Place::MipSlots);
         // The registry already shows the final exchange for each handle. Rewriting
         // its descriptors twice in the same drain would publish the same view.
@@ -11099,7 +11284,11 @@ impl HostList {
         crate::texlevels::reset(std::ptr::from_ref(self) as usize);
         crate::query::reset(self);
         self.zones.reset();
-        self.named.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        {
+            let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+            for slot in &self.last_reads { slot.store(0, Ordering::Relaxed); }
+            named.clear();
+        }
         self.entries.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.away.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.has_away.store(false, Ordering::Relaxed);
@@ -11151,6 +11340,19 @@ impl HostList {
     /// first ([`Named::last`]).
     #[cfg_attr(feature = "diagnostics", track_caller)]
     pub(crate) fn uses(&self, resource: crate::object::This, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) -> bool {
+        self.track_use::<true>(resource, copy, wanted)
+    }
+
+    #[cfg_attr(feature = "diagnostics", track_caller)]
+    #[inline]
+    pub(crate) fn track_use<const FAST: bool>(&self, resource: crate::object::This, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) -> bool {
+        let key = std::sync::Arc::as_ptr(copy) as usize;
+        let slot = &self.last_reads[((key as u64).wrapping_mul(0x9e3779b97f4a7c15) >> 60) as usize];
+        let write = wanted & WRITE_STATES != 0;
+        let reusable = FAST && !cfg!(feature = "diagnostics") && !write && copy.rest().is_none();
+        if reusable && slot.load(Ordering::Relaxed) == key {
+            return false;
+        }
         let legal = legal_for(copy.flags(), wanted);
         if copy.rest().is_some() {
             self.own_use(copy, wanted);
@@ -11164,11 +11366,10 @@ impl HostList {
         }
         // (By what the title asks: unordered access to a depth texture,
         // which its host copy's flags do not allow, writes its twin.)
-        let write = wanted & WRITE_STATES != 0;
         let class = use_class(wanted);
         let (before, _new) = {
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
-            let n = named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy));
+            let n = named.entry(key).or_insert_with(|| Named::of(copy));
             let before = std::mem::replace(&mut n.last, class);
             if before != class {
                 n.seen = 0;
@@ -11176,6 +11377,7 @@ impl HostList {
             let new = n.seen & wanted != wanted || wanted == 0 && before != class;
             n.seen |= wanted;
             n.write |= write;
+            slot.store(if reusable { key } else { 0 }, Ordering::Relaxed);
             (before, new)
         };
         // Diagnostics: what the title's barriers say of the texture where
@@ -11976,7 +12178,7 @@ impl HostList {
     /// `len` bytes of upload memory (256-byte aligned) until the list is
     /// reset: the host GPU address and the CPU pointer.
     pub(crate) fn scratch(&self, len: u64) -> Option<(u64, *mut u8)> {
-        self.scratch_at(len, false).map(|(_, gpu, data)| (gpu, data))
+        self.scratch_at::<256>(len, false).map(|(_, gpu, data)| (gpu, data))
     }
 
     /// As [`Self::scratch`], for a view of the bytes: the buffer they are
@@ -11992,15 +12194,23 @@ impl HostList {
     /// takes a count of its own (`InterfaceRef::to_owned`).
     #[allow(clippy::type_complexity)]
     pub(crate) fn scratch_view(&self, len: u64) -> Option<(windows::core::InterfaceRef<'_, ID3D12Resource>, u64, u64, *mut u8)> {
-        let (place, gpu, data) = self.scratch_at(len, true)?;
+        let (place, gpu, data) = self.scratch_at::<256>(len, true)?;
         let (buffer, offset) = place?;
         Some((buffer, offset, gpu, data))
+    }
+
+    /// Only for DWORD tables indexed through a raw view of the entire buffer.
+    pub(crate) fn scratch_words(&self, words: usize) -> Option<(windows::core::InterfaceRef<'_, ID3D12Resource>, u64, *mut u32)> {
+        let len = (words as u64).checked_mul(4)?;
+        let (place, _, data) = self.scratch_at::<4>(len, true)?;
+        let (buffer, offset) = place?;
+        Some((buffer, offset, data.cast()))
     }
 
     /// [`Self::scratch`]; with `place`, also the buffer, lent as
     /// [`Self::scratch_view`] says, and the offset in it.
     #[allow(clippy::type_complexity)]
-    fn scratch_at(&self, len: u64, place: bool) -> Option<(Option<(windows::core::InterfaceRef<'_, ID3D12Resource>, u64)>, u64, *mut u8)> {
+    fn scratch_at<const ALIGN: u64>(&self, len: u64, place: bool) -> Option<(Option<(windows::core::InterfaceRef<'_, ID3D12Resource>, u64)>, u64, *mut u8)> {
         // SAFETY: a buffer the list holds until its reset or release, which
         // a recording call that borrows the list does not see happen
         // ([`Self::scratch_view`]).
@@ -12009,7 +12219,7 @@ impl HostList {
         };
         let host = host()?;
         let mut s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
-        let len = len.max(1).next_multiple_of(256);
+        let len = len.max(1).checked_next_multiple_of(ALIGN)?;
         if len > SCRATCH_CHUNK {
             let (buffer, data) = scratch_buffer(host, len)?;
             name(&buffer, || format!("list scratch {len:#x}"));
@@ -12021,8 +12231,10 @@ impl HostList {
         }
         // The chunk in use while `len` fits in what is left of it, else the
         // next one (a list's first chunk may be a small one).
-        while s.current < s.chunks.len() && s.used + len > s.chunks[s.current].1 {
+        let mut span = scratch_span::<ALIGN>(s.used, len);
+        while s.current < s.chunks.len() && span.end > s.chunks[s.current].1 {
             (s.current, s.used) = (s.current + 1, 0);
+            span = 0..len;
         }
         if s.current == s.chunks.len() {
             let size = if s.chunks.is_empty() && len <= SCRATCH_FIRST {
@@ -12033,10 +12245,11 @@ impl HostList {
             let chunk = take_chunk(host, size)?;
             s.chunks.push((chunk, size));
             s.used = 0;
+            span = 0..len;
         }
         let (data, gpu) = (s.chunks[s.current].0.data, s.chunks[s.current].0.gpu);
-        let at = s.used;
-        s.used += len;
+        let at = span.start;
+        s.used = span.end;
         let place = place.then(|| (lent(&s.chunks[s.current].0.buffer), at));
         Some((place, gpu + at, (data + at as usize) as *mut u8))
     }
@@ -13531,20 +13744,31 @@ fn parses_a_valid_back_buffer_override() {
     }
 }
 
-/// A presentation-only override. The title can keep its render size and its
-/// original interface planes while the compositor targets a smaller back buffer.
+static REQUESTED_PRESENT_SIZE: OnceLock<(u32, u32)> = OnceLock::new();
+
+/// Uses the output selected at startup, even when the title presents a
+/// larger interface plane for compositing.
+pub fn set_requested_present_size(size: (u32, u32)) {
+    let supported = 1..=D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION;
+    if supported.contains(&size.0) && supported.contains(&size.1) && REQUESTED_PRESENT_SIZE.set(size).is_ok() {
+        tracing::info!(width = size.0, height = size.1, "present: back buffer follows the title's output setting");
+    }
+}
+
+/// The environment may provide a separate presentation-only override.
 fn fixed_present_size() -> Option<(u32, u32)> {
     static SIZE: OnceLock<Option<(u32, u32)>> = OnceLock::new();
-    *SIZE.get_or_init(|| {
+    let size = SIZE.get_or_init(|| {
         let value = std::env::var("LARP_PRESENT_SIZE").ok()?;
         let size = parse_present_size(&value);
         if let Some((width, height)) = size {
             tracing::info!(width, height, "present: fixed back buffer size (LARP_PRESENT_SIZE)");
         } else {
-            tracing::warn!(value, "present: invalid LARP_PRESENT_SIZE; using the title's planes");
+            tracing::warn!(value, "present: invalid LARP_PRESENT_SIZE ignored");
         }
         size
-    })
+    });
+    size.or_else(|| REQUESTED_PRESENT_SIZE.get().copied())
 }
 
 fn present_size(
@@ -13772,8 +13996,10 @@ impl Meter {
                     };
                     crate::pipeline::city::report();
                     mip_batch::report();
+                    crate::texevents::ahead::report();
                     let (prefetched, prefetched_ready) = crate::pipeline::bind_prefetch_counts();
                     let vram = crate::cardmem::figures();
+                    let texture_heaps = crate::texheap::bytes();
                     if let Some(host) = host() {
                         let (root_hits, root_created, root_evictions, root_bypasses) = host.roots.stats();
                         let (constants, indirect) = host.list_buffers.stats();
@@ -13790,6 +14016,8 @@ impl Meter {
                         pipeline_worker_boosts = crate::pipeline::worker_boosts(),
                         vram_used_mib = ?vram.map(|memory| memory.used >> 20),
                         vram_budget_mib = ?vram.map(|memory| memory.budget >> 20),
+                        texture_heaps_mib = ?texture_heaps.map(|[reserved, _]| reserved >> 20),
+                        texture_allocated_mib = ?texture_heaps.map(|[_, allocated]| allocated >> 20),
                         kept_mips_mib = crate::mips::kept_bytes() >> 20,
                         texture_distance_scale = crate::cardmem::texture_distance_scale(),
                         base_fps = format_args!("{:.2}", fps(&self.world_intervals)),
@@ -13797,6 +14025,7 @@ impl Meter {
                         low_0_1_percent = format_args!("{:.2}", fps(&self.world_intervals[..2])),
                         slower_than_30_fps = self.world_intervals.partition_point(|&us| us > 33_333),
                         over_40_ms = self.world_intervals.partition_point(|&us| us > 40_000),
+                        over_50_ms = self.world_intervals.partition_point(|&us| us > 50_000),
                         over_100_ms = self.world_intervals.partition_point(|&us| us > 100_000),
                         over_250_ms = self.world_intervals.partition_point(|&us| us > 250_000),
                         longest_ms =
@@ -15535,6 +15764,11 @@ impl Host {
                 let finished = FINISHED.load(Ordering::Acquire);
                 air = p.ahead.iter().filter(|(_, flown)| *flown > finished).count() as u64;
                 p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
+                    // Backpressure through the normal submission path instead
+                    // of accumulating present copies and their tagged inputs.
+                    if p.ahead.len() >= 3 {
+                        return None;
+                    }
                     let list = self.new_list().ok()?;
                     list.close();
                     p.ahead.push((list, 0));
@@ -15564,8 +15798,29 @@ impl Host {
             // one. Copied whole, that is the game's picture; else it is the back buffer once the first plane is
             // drawn on it scaled, below, as Intel's swap chain takes no HUD-less picture of another size than its
             // back buffer (larp-amd issue 339; after Not4Eric's pull request 288).
+            if whole && crate::xefg::presents() && crate::xefg::on() {
+                // The SDK uses legacy COPY_SOURCE barriers. COMMON and GENERIC_READ
+                // permit our copy but do not match the state passed to XeSS.
+                let mut exact = Vec::new();
+                for (sub, layout) in shown.layouts() {
+                    if layout != crate::barriers::LAYOUT_COPY_SOURCE
+                        && crate::barriers::holds(layout, crate::barriers::ACCESS_COPY_SOURCE)
+                    {
+                        let [there, back] = crate::barriers::around(
+                            texture, sub, layout, crate::barriers::ACCESS_COPY_SOURCE,
+                        );
+                        exact.push(there);
+                        unread.push(back);
+                    }
+                }
+                if !exact.is_empty() {
+                    crate::barriers::record_textures(list, &exact);
+                }
+            }
             if whole {
-                crate::xefg::tag(list, texture, D3D12_RESOURCE_STATE_COPY_SOURCE, [width, height]);
+                if let Some(inputs) = crate::xefg::tag(list, texture, D3D12_RESOURCE_STATE_COPY_SOURCE, [width, height]) {
+                    copy.hold(Box::new(inputs));
+                }
             }
             // The picture: the first plane, then the others over it. With
             // planes drawn, a saved frame is read from the picture.
@@ -15584,7 +15839,9 @@ impl Host {
                 if !whole {
                     crate::planes::record(self, list, &back, [width, height], format, texture, format, false);
                     // Taken now (valid only now), before the interface planes go over it; left as a render target.
-                    crate::xefg::tag(list, &back, D3D12_RESOURCE_STATE_RENDER_TARGET, [width, height]);
+                    if let Some(inputs) = crate::xefg::tag(list, &back, D3D12_RESOURCE_STATE_RENDER_TARGET, [width, height]) {
+                        copy.hold(Box::new(inputs));
+                    }
                 }
                 for plane in &over {
                     crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true);

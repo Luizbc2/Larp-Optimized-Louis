@@ -1070,9 +1070,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
 /// texture.
 #[cfg_attr(feature = "diagnostics", track_caller)]
 pub(crate) fn uses(list: &crate::host::HostList, resource: This, state: u32) {
-    if let Some((copy, _)) = crate::resource::host_side(resource) {
-        list.uses(resource, &copy, state);
-    }
+    crate::resource::note_use(list, resource, state);
 }
 
 const COPY_DEST: u32 = 0x400;

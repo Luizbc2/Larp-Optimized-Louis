@@ -11,6 +11,7 @@ publish.workspace = true
 blake3.workspace = true
 zlib-rs.workspace = true
 smallvec = "1"
+once_cell = "1"
 tracing.workspace = true
 larp-core.workspace = true
 larp-tracy.workspace = true

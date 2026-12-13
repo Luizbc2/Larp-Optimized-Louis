@@ -10,9 +10,8 @@
 //!
 //! The heaps and their pieces are D3D12 Memory Allocator's (`d3d12ma/`,
 //! built by `build.rs`), behind the functions here: heaps of [`BLOCK`]
-//! bytes in two pools of the layer's, by what they may hold
-//! (`d3d12ma/shim.cpp` has why the pools are the layer's and their heaps of
-//! one size), and a piece taken back when the host destroys the texture
+//! bytes for ordinary textures and 8 MiB blocks for compact textures
+//! (`d3d12ma/shim.cpp`), and a piece taken back when the host destroys the texture
 //! placed in it (the piece is the texture's private data).
 //!
 //! Whether a heap may be made for a texture is the budget's word
@@ -59,6 +58,7 @@ unsafe extern "C" {
     ) -> HRESULT;
     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
+    fn larp_d3d12ma_tight_alignment(heaps: *const c_void) -> i32;
 }
 
 /// The size of a heap of the pools': textures of up to this are cut from
@@ -91,10 +91,12 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
             };
             match made {
                 Ok(allocator) => {
+                    // SAFETY: the new allocator is live.
+                    let tight_alignment = unsafe { larp_d3d12ma_tight_alignment(allocator.0) != 0 };
                     tracing::info!(
-                        "placed textures: host textures cut from D3D12 Memory Allocator's heaps of {} MB in the \
-                         layer's pools, a heap made while the card's budget allows",
-                        BLOCK >> 20
+                        regular_heap_mib = BLOCK >> 20,
+                        tight_alignment,
+                        "placed textures: best-fit allocation, with 8 MiB heaps for compact textures"
                     );
                     Some(allocator)
                 }
@@ -107,6 +109,38 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
         .as_ref()
 }
 
+#[cfg(test)]
+#[test]
+#[ignore = "requires a D3D12 GPU; run alone"]
+fn compact_textures_use_one_small_heap() {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    let host = crate::host::host().expect("D3D12 host");
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: 32,
+        Height: 32,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        ..Default::default()
+    };
+    let textures: Vec<_> = (0..64)
+        .map(|_| texture(host, &desc, D3D12_RESOURCE_STATE_COMMON).expect("compact texture"))
+        .collect();
+    let [reserved, allocated] = bytes().expect("heap totals");
+    let allocator = allocator(host).unwrap();
+    // SAFETY: the test has kept every allocation alive.
+    let tight = unsafe { larp_d3d12ma_tight_alignment(allocator.0) != 0 };
+    println!(
+        "textures={}, reserved={} bytes, allocated={} bytes, tight_alignment={tight}",
+        textures.len(), reserved, allocated
+    );
+    assert_eq!(reserved, 8 << 20);
+    assert!(allocated <= 64 * 4096);
+}
+
 /// A host texture of `desc` (the host's layout) in `state`, placed in a
 /// piece of a heap of the allocator's (module comment: whether one may be
 /// made for it). `None`, said once, if the allocator or the host refuses
@@ -117,10 +151,24 @@ pub(crate) fn texture(
     desc: *const D3D12_RESOURCE_DESC,
     state: D3D12_RESOURCE_STATES,
 ) -> Option<ID3D12Resource> {
+    place_texture(host, desc, state, false)
+}
+
+/// A speculative miss is retried by the normal caller, which alone can grow heaps.
+pub(crate) fn existing_space(host: &crate::host::Host, desc: &D3D12_RESOURCE_DESC) -> Option<ID3D12Resource> {
+    place_texture(host, desc, windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COPY_DEST, true)
+}
+
+fn place_texture(
+    host: &crate::host::Host,
+    desc: *const D3D12_RESOURCE_DESC,
+    state: D3D12_RESOURCE_STATES,
+    existing: bool,
+) -> Option<ID3D12Resource> {
     let allocator = allocator(host)?;
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
-    let grow = crate::cardmem::may_grow(BLOCK);
+    let grow = if existing { -1 } else { i32::from(crate::cardmem::may_grow(BLOCK)) };
     // SAFETY: the allocator and the device are live; `desc` is a whole
     // description the caller holds; the out pointers are ours.
     let made = unsafe {
@@ -129,7 +177,7 @@ pub(crate) fn texture(
             host.device.as_raw(),
             desc,
             state.0,
-            grow.into(),
+            grow,
             &mut texture,
             &mut bytes,
             &mut how,
@@ -137,6 +185,9 @@ pub(crate) fn texture(
         )
     };
     if made.is_err() || texture.is_null() {
+        if existing {
+            return None;
+        }
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
             tracing::error!(

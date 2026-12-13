@@ -9,7 +9,7 @@
 //! 75.9 ms with their bytes, and under Wine each one also takes the lock
 //! over the process's memory map.
 //!
-//! Here the bytes are copied by one `rep movsb`, only where the source is
+//! Here the bytes are copied in place, only where the source is
 //! known readable from our own notes, decided before the copy
 //! (`crate::watch::read_only_why`): every 64 KiB block of the range is
 //! view memory we made read-only ourselves and the runtime has not remapped
@@ -35,7 +35,7 @@
 //!   every reader ([`read`] says why such a view is readable).
 //!
 //! A vectored handler stays as a backstop: an access violation or in-page
-//! error at the routine's one copy instruction sends the thread to the
+//! error at one of the routine's copy instructions sends the thread to the
 //! failure return, and the kernel then reads the range. The reads above
 //! expect none; one reader relies on it ([`copy_known`] of memory that
 //! may be gone). Guard pages and stack overflows are not taken.
@@ -70,6 +70,49 @@ std::arch::global_asm!(
     "pop rdi",
     "ret",
     ".seh_endproc",
+    ".p2align 4",
+    ".globl larp_read_avx2",
+    ".def larp_read_avx2; .scl 2; .type 32; .endef",
+    ".seh_proc larp_read_avx2",
+    "larp_read_avx2:",
+    "push rdi",
+    ".seh_pushreg rdi",
+    "push rsi",
+    ".seh_pushreg rsi",
+    ".seh_endprologue",
+    "mov rdi, rcx",
+    "mov rsi, rdx",
+    "mov rcx, r8",
+    "shr rcx, 5",
+    ".p2align 4",
+    ".globl larp_read_avx2_load",
+    "larp_read_avx2_load:",
+    "vmovdqu ymm0, ymmword ptr [rsi]",
+    ".globl larp_read_avx2_store",
+    "larp_read_avx2_store:",
+    "vmovdqu ymmword ptr [rdi], ymm0",
+    "add rsi, 32",
+    "add rdi, 32",
+    "dec rcx",
+    "jnz larp_read_avx2_load",
+    "vzeroupper",
+    "mov rcx, r8",
+    "and rcx, 31",
+    ".globl larp_read_avx2_tail",
+    "larp_read_avx2_tail:",
+    "rep movsb",
+    "xor eax, eax",
+    "pop rsi",
+    "pop rdi",
+    "ret",
+    ".globl larp_read_avx2_fault",
+    "larp_read_avx2_fault:",
+    "vzeroupper",
+    "mov eax, 1",
+    "pop rsi",
+    "pop rdi",
+    "ret",
+    ".seh_endproc",
 );
 
 #[cfg(target_arch = "x86_64")]
@@ -77,9 +120,30 @@ unsafe extern "C" {
     /// Copies `len` bytes from `src` to `dst`; 0 if done, 1 if a page
     /// faulted (part of `dst` may be written).
     fn larp_read_in_place(dst: *mut u8, src: *const u8, len: usize) -> u32;
+    /// Requires AVX2 and a length of at least one vector.
+    fn larp_read_avx2(dst: *mut u8, src: *const u8, len: usize) -> u32;
     /// The copy instruction, and where a fault in it goes on.
     static larp_read_in_place_at: u8;
     static larp_read_in_place_fault: u8;
+    static larp_read_avx2_load: u8;
+    static larp_read_avx2_store: u8;
+    static larp_read_avx2_tail: u8;
+    static larp_read_avx2_fault: u8;
+}
+
+/// The same checks and failure result apply to both copy implementations.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn copy_in_place(dst: *mut u8, src: *const u8, len: usize) -> bool {
+    static AVX2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // SAFETY: the caller installed the copy fault handler and owns the output.
+    unsafe {
+        if (128..=512).contains(&len) && *AVX2.get_or_init(|| std::is_x86_feature_detected!("avx2")) {
+            larp_read_avx2(dst, src, len) == 0
+        } else {
+            larp_read_in_place(dst, src, len) == 0
+        }
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -98,12 +162,17 @@ fn install() {
                 return EXCEPTION_CONTINUE_SEARCH;
             }
             let context = &mut *(*info).ContextRecord;
-            if context.Rip as usize != std::ptr::addr_of!(larp_read_in_place_at) as usize {
+            let ip = context.Rip;
+            context.Rip = if ip == std::ptr::addr_of!(larp_read_in_place_at) as u64 {
+                std::ptr::addr_of!(larp_read_in_place_fault) as u64
+            } else if ip == std::ptr::addr_of!(larp_read_avx2_load) as u64
+                || ip == std::ptr::addr_of!(larp_read_avx2_store) as u64
+                || ip == std::ptr::addr_of!(larp_read_avx2_tail) as u64
+            {
+                std::ptr::addr_of!(larp_read_avx2_fault) as u64
+            } else {
                 return EXCEPTION_CONTINUE_SEARCH;
-            }
-            // Not expected (the source is known readable, the destination
-            // is ours): the kernel reads the range, as it would have.
-            context.Rip = std::ptr::addr_of!(larp_read_in_place_fault) as u64;
+            };
             EXCEPTION_CONTINUE_EXECUTION
         }
     }
@@ -261,7 +330,7 @@ pub(crate) fn steps_line(frames: f64) {
 }
 
 /// Copies `len` bytes of title memory at `src` to `dst` with the routine's
-/// one instruction and nothing asked first: for a source the caller knows
+/// fault-checked copy and nothing asked first: for a source the caller knows
 /// committed (the fed heap's memory, `crate::heapfeed`, shown whole by the
 /// runtime's views when its card buffer was made, and reserved for the
 /// run), or for one that may be gone, where a failed read is the answer
@@ -276,7 +345,7 @@ pub(crate) fn copy_known(src: *const u8, dst: *mut u8, len: usize) -> bool {
         install();
         // SAFETY: `dst` is the caller's mapped writable memory of `len`
         // bytes; a fault reading the source goes to the failure return.
-        unsafe { larp_read_in_place(dst, src, len) == 0 }
+        unsafe { copy_in_place(dst, src, len) }
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
@@ -321,7 +390,7 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
             // bytes; the source is committed readable memory of the
             // title's for the run (a fault goes to the failure return).
             let done = crate::vmcalls::timed(
-                || unsafe { larp_read_in_place(dst, src, len) } == 0,
+                || unsafe { copy_in_place(dst, src, len) },
                 |_| crate::vmcalls::Vm::ReadInPlace,
             );
             step_read(if done { how::HEAPS } else { how::FAULTED });
@@ -354,7 +423,7 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
         // hand, or shown by views the runtime mapped committed, and stay
         // committed while `_held` is held.
         let done = crate::vmcalls::timed(
-            || unsafe { larp_read_in_place(dst, src, len) } == 0,
+            || unsafe { copy_in_place(dst, src, len) },
             |_| crate::vmcalls::Vm::ReadInPlace,
         );
         step_read(if done { taken } else { how::FAULTED });
@@ -364,5 +433,50 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
     {
         let _ = (src, dst, len);
         false
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod tests {
+    use super::copy_known;
+    use std::ffi::c_void;
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        VirtualProtect,
+    };
+
+    #[test]
+    fn copies_exact_bytes_with_unaligned_source_and_tail() {
+        let source = (0..4100).map(|i| (i * 31) as u8).collect::<Vec<_>>();
+        let mut dest = [0u8; 4100];
+        for len in [0, 31, 63, 64, 127, 128, 255, 319, 511, 512, 513, 769, 4096] {
+            dest.fill(0x7f);
+            assert!(copy_known(source[1..].as_ptr(), dest[3..].as_mut_ptr(), len));
+            assert_eq!(dest[3..3 + len], source[1..1 + len]);
+            assert_eq!(dest[2], 0x7f);
+            assert_eq!(dest[3 + len], 0x7f);
+        }
+    }
+
+    #[test]
+    fn both_copy_paths_fail_cleanly_at_an_unreadable_page() {
+        const PAGE: usize = 4096;
+        // SAFETY: this test owns its private two-page allocation and does not
+        // change any protection outside it.
+        unsafe {
+            let pages = VirtualAlloc(std::ptr::null_mut(), PAGE * 2, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            assert!(!pages.is_null());
+            let boundary = pages.cast::<u8>().add(PAGE);
+            let mut previous = 0;
+            assert_ne!(VirtualProtect(boundary.cast::<c_void>(), PAGE, PAGE_NOACCESS, &mut previous), 0);
+            let mut dest = [0u8; 2304];
+            let failed = [15, 128, 2288].map(|len| !copy_known(boundary.sub(7), dest.as_mut_ptr(), len));
+            let tail_failed = !copy_known(boundary.sub(128), dest.as_mut_ptr(), 129);
+            let copied_to_end = copy_known(boundary.sub(159), dest.as_mut_ptr(), 159);
+            assert_ne!(VirtualFree(pages, 0, MEM_RELEASE), 0);
+            assert_eq!(failed, [true; 3]);
+            assert!(tail_failed);
+            assert!(copied_to_end);
+        }
     }
 }

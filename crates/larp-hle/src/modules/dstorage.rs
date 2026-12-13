@@ -29,6 +29,7 @@ use std::os::windows::fs::FileExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
 
 use larp_formats::bcpack::{self, Tables};
 use larp_gpu::mips::Destination;
@@ -484,6 +485,7 @@ struct Lanes {
     /// Bytes of staging held by running requests, and the limit.
     staged: u64,
     staging: u64,
+    staging_pressure: StagingPressure,
     /// A start waited for staging space since the last finish.
     starved: bool,
     blocked: Option<BlockedWinner>,
@@ -495,6 +497,34 @@ struct Lanes {
     lane_now: [u64; 3],
     /// Drain older submissions first within the same priority class.
     oldest_first: bool,
+}
+
+#[derive(Default)]
+struct StagingPressure {
+    last_sample: Option<Instant>,
+    limited: bool,
+}
+
+impl StagingPressure {
+    fn sample(&mut self) {
+        let now = Instant::now();
+        if self.last_sample.is_some_and(|at| now.duration_since(at) < Duration::from_secs(1)) {
+            return;
+        }
+        self.last_sample = Some(now);
+        let Some(available) = larp_gpu::available_physical_ram() else { return };
+        let previous = self.limited;
+        // Leave room for upload heaps, shader compilation and the title's working set.
+        self.limited = available < if previous { 3 << 30 } else { 2 << 30 };
+        if previous != self.limited {
+            larp_gpu::mips::limit_read_pool(self.limited);
+            tracing::info!(limited = self.limited, available_mib = available >> 20, "dstorage: staging pressure");
+        }
+    }
+
+    fn limit(&self, configured: u64) -> u64 {
+        if self.limited { configured.div_ceil(2) } else { configured }
+    }
 }
 
 type WaitingRead = (u64, Request, Stamp, Option<Destination>);
@@ -584,6 +614,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     next_seq: 0,
                     staged: 0,
                     staging: staging_override().unwrap_or(STAGING),
+                    staging_pressure: StagingPressure::default(),
                     starved: false,
                     blocked: None,
                     clock: [0; 3],
@@ -658,6 +689,7 @@ fn work(scheduler: &'static Scheduler) {
     let mut scratch = Scratch::default();
     let mut lanes = scheduler.lock();
     loop {
+        lanes.staging_pressure.sample();
         let Some(mut job) = lanes.start() else {
             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
             continue;
@@ -716,7 +748,7 @@ impl Lanes {
 
         let clock = self.clock;
         let staged = self.staged;
-        let staging = self.staging;
+        let staging = self.staging_pressure.limit(self.staging);
         let oldest_first = self.oldest_first;
         let key = |l: &Lane, seq: u64| (clock[l.class], l.class, if oldest_first { seq } else { l.clock }, seq);
         let fits = |bytes: u64| staged == 0 || staged.saturating_add(bytes) <= staging;
@@ -1235,7 +1267,8 @@ fn execute(request: &Request, into: Option<&Destination>, scratch: &mut Scratch)
         // at the failed request (runs amd-C and amd-C2, seconds after the
         // world's first frame). It is read beside and copied in: our copy
         // faults into the guard like the title's own writes.
-        let bounce = options & MEMORY_SOURCE == 0;
+        // Our own mip buffers have no write-watch guards. Read straight into them.
+        let bounce = options & MEMORY_SOURCE == 0 && !matches!(into, Some(Destination::Buffer(_)));
         return stats::timed(Phase::Write, || {
             into_destination(request, into, size, |out| {
                 if !bounce {
@@ -1513,8 +1546,8 @@ fn into_destination(
             // SAFETY: the buffer holds the request's `destination_size`
             // bytes, at least `len`, and the request's hold keeps them until
             // it has run.
-            let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
-            return fill(out).map(drop);
+            let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), request.destination_size as usize) };
+            return fill_mip(out, len, fill);
         }
         // (None: a page destination, which `execute` fails before.)
         Some(Destination::Refused) | None => return Err(E_INVALIDARG),
@@ -1533,6 +1566,30 @@ fn into_destination(
     // nothing to tell it again. (After a failure too: part may be written.)
     larp_gpu::kernel_wrote(request.destination as usize, len);
     done.map(drop)
+}
+
+/// Recycled mip buffers can contain older data. Plain reads can be shorter
+/// than their destination, and BCPack and cached decodes can return less too.
+fn fill_mip(out: &mut [u8], len: usize, fill: impl FnOnce(&mut [u8]) -> Result<usize, HRESULT>) -> Result<(), HRESULT> {
+    let n = fill(out.get_mut(..len).ok_or(E_INVALIDARG)?)?;
+    if n > len { return Err(E_INVALIDARG); }
+    out[n..].fill(0);
+    Ok(())
+}
+
+#[test]
+fn pooled_mip_read_clears_plain_and_decoded_tails() {
+    for (len, n) in [(8, 8), (5, 5), (8, 5), (5, 0)] {
+        let mut data = [0xcd; 8];
+        fill_mip(&mut data, len, |out| {
+            assert_eq!(out.len(), len);
+            out[..n].fill(7);
+            Ok(n)
+        }).unwrap();
+        assert!(data[..n].iter().all(|&v| v == 7));
+        assert!(data[n..].iter().all(|&v| v == 0));
+    }
+    assert!(fill_mip(&mut [0; 4], 2, |_| Ok(3)).is_err());
 }
 
 /// Slots by the 2020 order, which the argument shapes at
@@ -1712,6 +1769,7 @@ mod queue_tests {
             next_seq: 0,
             staged: 0,
             staging,
+            staging_pressure: StagingPressure::default(),
             starved: false,
             blocked: None,
             clock: [0; 3],

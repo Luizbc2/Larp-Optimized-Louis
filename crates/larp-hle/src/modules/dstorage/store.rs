@@ -85,6 +85,7 @@ static PENDING: AtomicU64 = AtomicU64::new(0);
 // Counts since the last report (the last two are the store's size).
 static HITS: AtomicU64 = AtomicU64::new(0);
 static HIT_BYTES: AtomicU64 = AtomicU64::new(0);
+static SEED_HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
 static BAD: AtomicU64 = AtomicU64::new(0);
 static MEMORY: AtomicU64 = AtomicU64::new(0);
@@ -170,10 +171,28 @@ struct Entry {
 
 static STORE: OnceLock<Store> = OnceLock::new();
 
+struct Seed {
+    data: PathBuf,
+    index: RwLock<IndexMap>,
+}
+
+static SEED: OnceLock<Seed> = OnceLock::new();
+
 fn parse_cap_bytes(raw: Option<&str>) -> u64 {
     raw.and_then(|v| v.trim().parse::<u64>().ok())
         .unwrap_or(DEFAULT_CAP_GB)
         .saturating_mul(1 << 30)
+}
+
+/// Disable producers while holding the queue lock they use when publishing.
+/// Drop decoded buffers after releasing the lock.
+fn stop_writing(store: &Store) {
+    let pending = {
+        let mut queue = store.queue.lock().unwrap_or_else(|e| e.into_inner());
+        WRITING.store(false, Release);
+        std::mem::take(&mut *queue)
+    };
+    drop(pending);
 }
 
 /// Keeps decoded results in `dir` (a folder of the cache) across runs. The
@@ -184,24 +203,27 @@ pub(crate) fn open(dir: PathBuf) {
     if STORE.set(store).is_err() {
         return;
     }
+    let store = STORE.get().expect("the decoded-result store was just set");
     STATE.store(LOADING, Release);
     let started = std::thread::Builder::new()
         .name("dstorage store".into())
         .spawn(move || {
-            let Some(store) = STORE.get() else { return };
             match load(store, &dir) {
                 Ok(files) => {
+                    load_seed();
                     STATE.store(READY, Release);
                     write(store, files);
                 }
                 Err(error) => {
                     STATE.store(FAILED, Release);
+                    stop_writing(store);
                     tracing::warn!(dir = %dir.display(), %error, "dstorage store: cannot be opened; nothing is stored or served");
                 }
             }
         });
     if started.is_err() {
         STATE.store(FAILED, Release);
+        stop_writing(store);
     }
 }
 
@@ -244,6 +266,13 @@ struct Files {
     index_end: u64,
 }
 
+struct Index {
+    map: IndexMap,
+    data_end: u64,
+    index_end: u64,
+    bad: u64,
+}
+
 fn read_all_at(file: &std::fs::File, mut out: &mut [u8], mut at: u64) -> std::io::Result<()> {
     while !out.is_empty() {
         match file.seek_read(out, at)? {
@@ -284,14 +313,8 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
             .open(dir.join(name))
     };
     let (data, index) = (open("data.bin")?, open("index.bin")?);
-    let mut header = [0u8; HEADER as usize];
-    header[..16].copy_from_slice(MAGIC);
-    header[16..].copy_from_slice(&identity());
-    let ours = |file: &std::fs::File| {
-        let mut found = [0u8; HEADER as usize];
-        read_all_at(file, &mut found, 0).is_ok() && found == header
-    };
-    if !(ours(&data) && ours(&index)) {
+    let header = header();
+    if !(header_matches(&data, &header) && header_matches(&index, &header)) {
         let had = data.metadata()?.len();
         data.set_len(0)?;
         index.set_len(0)?;
@@ -311,41 +334,7 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
     }
     let data_len = data.metadata()?.len();
     let index_len = index.metadata()?.len();
-    let whole = (index_len - HEADER) as usize / INDEX_RECORD;
-    let mut map = IndexMap::with_capacity_and_hasher(whole, Default::default());
-    let (mut data_end, mut bad) = (HEADER, 0u64);
-    let mut chunk = vec![0u8; INDEX_CHUNK_RECORDS.min(whole.max(1)) * INDEX_RECORD];
-    let mut remaining = whole;
-    let mut at = HEADER;
-    while remaining > 0 {
-        let take = remaining.min(INDEX_CHUNK_RECORDS);
-        let bytes = take * INDEX_RECORD;
-        read_all_at(&index, &mut chunk[..bytes], at)?;
-        for record in chunk[..bytes].chunks_exact(INDEX_RECORD) {
-            let word = |off: usize| u32::from_le_bytes(record[off..off + 4].try_into().unwrap_or_default());
-            let own = word(INDEX_RECORD - 4);
-            let loc = Loc {
-                offset: u64::from_le_bytes(record[KEY..KEY + 8].try_into().unwrap_or_default()),
-                path_len: word(KEY + 8),
-                len: word(KEY + 12),
-                crc: word(KEY + 16),
-            };
-            if zlib_rs::crc32::crc32(0, &record[..INDEX_RECORD - 4]) != own
-                || loc.offset < HEADER
-                || loc.offset.saturating_add(loc.record_len()) > data_len
-            {
-                bad += 1;
-                continue;
-            }
-            let key = Key(record[..KEY].try_into().unwrap_or([0; KEY]));
-            // A later record of a key (one stored again after a bad read) wins.
-            map.insert(key, loc);
-            data_end = data_end.max(loc.offset + loc.record_len());
-        }
-        remaining -= take;
-        at += bytes as u64;
-    }
-    let index_end = HEADER + (whole * INDEX_RECORD) as u64;
+    let Index { map, data_end, index_end, bad } = read_index(&index, data_len, index_len)?;
     if index_len > index_end {
         index.set_len(index_end)?;
     }
@@ -365,12 +354,86 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
         "dstorage store: read"
     );
     *store.index.write().unwrap_or_else(|e| e.into_inner()) = map;
-    Ok(Files {
-        data,
-        index,
-        data_end,
-        index_end,
-    })
+    Ok(Files { data, index, data_end, index_end })
+}
+
+fn header() -> [u8; HEADER as usize] {
+    let mut header = [0u8; HEADER as usize];
+    header[..16].copy_from_slice(MAGIC);
+    header[16..].copy_from_slice(&identity());
+    header
+}
+
+fn header_matches(file: &std::fs::File, header: &[u8; HEADER as usize]) -> bool {
+    let mut found = [0u8; HEADER as usize];
+    read_all_at(file, &mut found, 0).is_ok() && &found == header
+}
+
+fn read_index(index: &std::fs::File, data_len: u64, index_len: u64) -> std::io::Result<Index> {
+    let whole = index_len.saturating_sub(HEADER) as usize / INDEX_RECORD;
+    let mut map = IndexMap::with_capacity_and_hasher(whole, Default::default());
+    let (mut data_end, mut bad) = (HEADER, 0u64);
+    let mut chunk = vec![0u8; INDEX_CHUNK_RECORDS.min(whole.max(1)) * INDEX_RECORD];
+    let mut remaining = whole;
+    let mut at = HEADER;
+    while remaining > 0 {
+        let take = remaining.min(INDEX_CHUNK_RECORDS);
+        let bytes = take * INDEX_RECORD;
+        read_all_at(index, &mut chunk[..bytes], at)?;
+        for record in chunk[..bytes].chunks_exact(INDEX_RECORD) {
+            let word = |off: usize| u32::from_le_bytes(record[off..off + 4].try_into().unwrap_or_default());
+            let own = word(INDEX_RECORD - 4);
+            let loc = Loc {
+                offset: u64::from_le_bytes(record[KEY..KEY + 8].try_into().unwrap_or_default()),
+                path_len: word(KEY + 8),
+                len: word(KEY + 12),
+                crc: word(KEY + 16),
+            };
+            let key = Key(record[..KEY].try_into().unwrap_or([0; KEY]));
+            if zlib_rs::crc32::crc32(0, &record[..INDEX_RECORD - 4]) != own
+                || loc.offset < HEADER
+                || loc.offset.saturating_add(loc.record_len()) > data_len
+                || loc.len > key.destination_size()
+            {
+                bad += 1;
+                continue;
+            }
+            // A later record of a key (one stored again after a bad read) wins.
+            map.insert(key, loc);
+            data_end = data_end.max(loc.offset + loc.record_len());
+        }
+        remaining -= take;
+        at += bytes as u64;
+    }
+    let index_end = HEADER + (whole * INDEX_RECORD) as u64;
+    Ok(Index { map, data_end, index_end, bad })
+}
+
+/// The seed is read-only. In particular, older caches never go through
+/// `load`, which can reset headers and truncate the writer's data.
+fn open_seed(dir: &Path) -> std::io::Result<Seed> {
+    let open = |name: &str| {
+        OpenOptions::new().read(true).share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE).open(dir.join(name))
+    };
+    let (data, index) = (open("data.bin")?, open("index.bin")?);
+    let header = header();
+    if !(header_matches(&data, &header) && header_matches(&index, &header)) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "cache identity differs"));
+    }
+    let parsed = read_index(&index, data.metadata()?.len(), index.metadata()?.len())?;
+    Ok(Seed { data: dir.join("data.bin"), index: RwLock::new(parsed.map) })
+}
+
+fn load_seed() {
+    let Some(dir) = std::env::var_os("LARP_DSTORAGE_SEED_CACHE").map(PathBuf::from) else { return };
+    match open_seed(&dir) {
+        Ok(seed) => {
+            let entries = seed.index.read().unwrap_or_else(|e| e.into_inner()).len();
+            let _ = SEED.set(seed);
+            tracing::info!(%entries, dir = %dir.display(), "dstorage store: read-only seed ready");
+        }
+        Err(error) => tracing::warn!(%error, dir = %dir.display(), "dstorage store: read-only seed unavailable"),
+    }
 }
 
 enum WriteOutcome {
@@ -487,9 +550,7 @@ fn write(store: &Store, mut files: Files) {
             }
             Err(error) => {
                 tracing::warn!(%error, "dstorage store: a write failed; nothing more is stored in this run");
-                let mut queue = store.queue.lock().unwrap_or_else(|e| e.into_inner());
-                WRITING.store(false, Release);
-                queue.clear();
+                stop_writing(store);
                 return;
             }
         }
@@ -536,6 +597,12 @@ impl Hash for Key {
 }
 
 impl Key {
+    const DESTINATION_SIZE: std::ops::Range<usize> = 40..44;
+
+    fn destination_size(&self) -> u32 {
+        u32::from_le_bytes(self.0[Self::DESTINATION_SIZE].try_into().expect("request destination size in cache key"))
+    }
+
     fn of(file: &FileId, request: &Request) -> Key {
         let mut key = [0u8; KEY];
         let decoding = request.options & (ZLIB | BCPACK);
@@ -544,10 +611,10 @@ impl Key {
         for (i, w) in words.iter().enumerate() {
             key[i * 8..i * 8 + 8].copy_from_slice(&w.to_le_bytes());
         }
-        let small = [request.source_size, intermediate, request.destination_size, decoding as u32];
-        for (i, w) in small.iter().enumerate() {
-            key[32 + i * 4..36 + i * 4].copy_from_slice(&w.to_le_bytes());
-        }
+        key[32..36].copy_from_slice(&request.source_size.to_le_bytes());
+        key[36..40].copy_from_slice(&intermediate.to_le_bytes());
+        key[Self::DESTINATION_SIZE].copy_from_slice(&request.destination_size.to_le_bytes());
+        key[44..48].copy_from_slice(&(decoding as u32).to_le_bytes());
         Key(key)
     }
 }
@@ -587,6 +654,7 @@ pub(crate) fn wanted<'a>(request: &Request, file: Option<&'a FileId>) -> Option<
 /// Per-thread reader handle and reusable scratch buffer for cache hits.
 struct Reader {
     open: Option<(PathBuf, std::fs::File)>,
+    other: Option<(PathBuf, std::fs::File)>,
     scratch: Vec<u8>,
 }
 
@@ -594,19 +662,19 @@ impl Reader {
     const fn new() -> Self {
         Self {
             open: None,
+            other: None,
             scratch: Vec::new(),
         }
     }
 
     fn file_for(&mut self, path: &Path) -> Option<&std::fs::File> {
-        let matches = self.open.as_ref().is_some_and(|(p, _)| p == path);
-        if !matches {
-            self.open = OpenOptions::new()
-                .read(true)
-                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-                .open(path)
-                .ok()
-                .map(|file| (path.to_path_buf(), file));
+        if self.open.as_ref().is_none_or(|(p, _)| p != path) {
+            if self.other.as_ref().is_some_and(|(p, _)| p == path) {
+                std::mem::swap(&mut self.open, &mut self.other);
+            } else {
+                let file = OpenOptions::new().read(true).share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE).open(path).ok()?;
+                self.other = self.open.replace((path.to_path_buf(), file));
+            }
         }
         self.open.as_ref().map(|(_, file)| file)
     }
@@ -674,15 +742,27 @@ impl Wanted<'_> {
             return None;
         }
         let store = STORE.get()?;
-        self.get_from(store)
+        if let Some(local) = self.get_from(store) {
+            return Some(local);
+        }
+        let fallback = SEED.get().and_then(|seed| self.find(&seed.data, &seed.index));
+        if fallback.is_some() {
+            if SEED_HITS.fetch_add(1, Relaxed) == 0 {
+                tracing::info!("dstorage store: served a decoded texture from the read-only seed");
+            }
+        } else {
+            MISSES.fetch_add(1, Relaxed);
+        }
+        fallback
     }
 
     fn get_from(&self, store: &Store) -> Option<Stored> {
-        let Some(loc) = store.index.read().unwrap_or_else(|e| e.into_inner()).get(&self.key).copied() else {
-            MISSES.fetch_add(1, Relaxed);
-            return None;
-        };
-        match self.read(store, loc) {
+        self.find(&store.data, &store.index)
+    }
+
+    fn find(&self, data: &Path, index: &RwLock<IndexMap>) -> Option<Stored> {
+        let loc = index.read().unwrap_or_else(|e| e.into_inner()).get(&self.key).copied()?;
+        match self.read(data, loc) {
             Ok(stored) => {
                 HITS.fetch_add(1, Relaxed);
                 HIT_BYTES.fetch_add(u64::from(loc.len), Relaxed);
@@ -694,7 +774,7 @@ impl Wanted<'_> {
             }
             Err(Unread::Bad) => {
                 BAD.fetch_add(1, Relaxed);
-                let mut index = store.index.write().unwrap_or_else(|e| e.into_inner());
+                let mut index = index.write().unwrap_or_else(|e| e.into_inner());
                 if index.get(&self.key) == Some(&loc) {
                     index.remove(&self.key);
                 }
@@ -705,12 +785,15 @@ impl Wanted<'_> {
 
     /// Reads and checks the record at `loc`, through this thread's own
     /// handle on the data file and reusable scratch buffer.
-    fn read(&self, store: &Store, loc: Loc) -> Result<Stored, Unread> {
+    fn read(&self, data: &Path, loc: Loc) -> Result<Stored, Unread> {
+        if loc.path_len as usize != self.file.path.len() {
+            return Err(Unread::Bad);
+        }
         let need = loc.record_len() as usize;
         let (mut record, read) = READER.with(|cell| {
             let mut reader = cell.borrow_mut();
             let mut record = std::mem::take(&mut reader.scratch);
-            let Some(file) = reader.file_for(&store.data) else {
+            let Some(file) = reader.file_for(data) else {
                 reader.return_scratch(record);
                 return (Vec::new(), None);
             };
@@ -863,10 +946,13 @@ mod tests {
     impl Drop for TempDir {
         fn drop(&mut self) {
             let _ = READER.try_with(|cell| {
-                if let Ok(mut reader) = cell.try_borrow_mut()
-                    && reader.open.as_ref().is_some_and(|(p, _)| p.starts_with(&self.0))
-                {
-                    reader.open = None;
+                if let Ok(mut reader) = cell.try_borrow_mut() {
+                    if reader.open.as_ref().is_some_and(|(p, _)| p.starts_with(&self.0)) {
+                        reader.open = None;
+                    }
+                    if reader.other.as_ref().is_some_and(|(p, _)| p.starts_with(&self.0)) {
+                        reader.other = None;
+                    }
                 }
             });
             let _ = std::fs::remove_dir_all(&self.0);
@@ -968,6 +1054,31 @@ mod tests {
     }
 
     #[test]
+    fn seed_serves_compatible_entries_without_repairing_the_original_files() {
+        let dir = TempDir::new("seed");
+        let store = Store::new(&dir.0, 16 << 20);
+        let mut files = load(&store, &dir.0).expect("load original store");
+        let file = fake_file("G:\\data\\seed.rpf");
+        let payload = vec![0x41; 4096];
+        let entry = make_entry(&file, 0x100, payload.clone());
+        append_entry(&store, &mut files, &entry, &mut Vec::new()).expect("write original entry");
+        write_all_at(&files.index, &[0xAA; 13], files.index_end).expect("torn index");
+        write_all_at(&files.data, &[0xBB; 17], files.data_end).expect("unindexed data");
+
+        let seed = open_seed(&dir.0).expect("compatible seed");
+        let wanted = Wanted { key: entry.key, file: &file };
+        let unknown = Wanted { key: fake_key(&file, 0x200, 4096), file: &file };
+        assert_eq!(wanted.find(&seed.data, &seed.index).unwrap().bytes(), payload);
+        assert!(unknown.find(&seed.data, &seed.index).is_none());
+        assert_eq!(files.index.metadata().unwrap().len(), files.index_end + 13);
+        assert_eq!(files.data.metadata().unwrap().len(), files.data_end + 17);
+
+        write_all_at(&files.index, &[0xCC], 16).expect("change identity");
+        assert!(matches!(open_seed(&dir.0), Err(e) if e.kind() == std::io::ErrorKind::InvalidData));
+        assert_eq!(files.index.metadata().unwrap().len(), files.index_end + 13);
+    }
+
+    #[test]
     fn reader_scratch_buffer_reused_and_outlier_not_retained() {
         let dir = TempDir::new("scratch");
         let store = Store::new(&dir.0, 64 << 20);
@@ -1028,7 +1139,7 @@ mod tests {
             len: payload.len() as u32,
             crc: zlib_rs::crc32::crc32(0, &payload),
         };
-        assert!(matches!(wanted.read(&store, dummy_loc), Err(Unread::NoReader)));
+        assert!(matches!(wanted.read(&store.data, dummy_loc), Err(Unread::NoReader)));
 
         // Once the store is created, the same thread immediately succeeds.
         let mut files = load(&store, &dir.0).expect("load store");

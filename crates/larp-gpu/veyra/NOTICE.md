@@ -1,0 +1,7 @@
+# XeSS compatibility for Louis V2
+
+Adapted on 2026-12-12 from [Veyra NRVideo 2.2.5](https://github.com/Likely7/Veyra-NRVideo/tree/4be50a12a51dbb874a9f973ce7451ea610d8d710), by Likely7 and contributors, under GPL-3.0. See the repository LICENSE. The code in this directory includes the frame scheduler, optional multi-frame compatibility, thunk and file identification utilities. Their original credits include [OptiScaler](https://github.com/Coldwood1026/OptiScaler/tree/70676c5f037c8c26f1ec355b250a72303cd268da) and [Magpie Experimental](https://github.com/SAOG0721/Magpie). See [upstream notices](https://github.com/Likely7/Veyra-NRVideo/blob/v2.2.5/THIRD_PARTY_NOTICES.md).
+
+Louis uses the SHA-256 and size checks, omits the video application and private timing traces, resets the fallback clock after a pause and adds a narrow adapter for a maximum of two generated frames. The Intel context, scene inputs and live selection belong to the Rust renderer. A single context remains active for the session.
+
+This directory contains no Intel binaries. Intel's [standard SDK terms](https://github.com/intel/xess/blob/v3.0.2/LICENSE.txt) prohibit changes to the software or its operation during execution. The optional experimental AMD compatibility path changes the provider in process memory and requires separate permission from Intel. Leave it off under the standard terms. Stock operation uses the public API and the multiplier ceiling the provider reports.

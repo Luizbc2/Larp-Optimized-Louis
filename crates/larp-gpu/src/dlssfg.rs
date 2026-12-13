@@ -248,8 +248,12 @@ pub fn xess_control() -> Option<(u32, bool)> {
     crate::xefg::control()
 }
 
-pub fn toggle_xess() {
-    crate::xefg::toggle();
+pub fn xess_three_available() -> bool {
+    crate::xefg::three_available()
+}
+
+pub fn select_xess(multiplier: u32) -> bool {
+    crate::xefg::request(multiplier)
 }
 
 /// For the settings menu: how frame generation stands against what was

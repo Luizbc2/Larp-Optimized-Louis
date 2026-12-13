@@ -47,7 +47,7 @@ use std::time::{Duration, Instant};
 use crate::hostmem::Pool;
 
 mod texture_pressure;
-pub(crate) use texture_pressure::TexturePressure;
+pub(crate) use texture_pressure::{TexturePressure, severe_texture_pressure};
 pub use texture_pressure::texture_distance_scale;
 
 /// What may be done with a pool's memory when the use nears the target

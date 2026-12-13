@@ -68,6 +68,8 @@ pub(crate) struct Shadow {
     copied: Mutex<Vec<u64>>,
     /// Whether the memory is write-watched: unknown, yes, no.
     watched: AtomicU8,
+    /// A heap-view pass already recorded the whole copy for this frame.
+    heap_refresh: HeapRefresh,
     /// Ranges shaders of a submission not yet copied back may be writing:
     /// title memory there is older than the copy.
     pending: Mutex<Pending>,
@@ -1746,6 +1748,32 @@ unsafe impl Send for Shadow {}
 // SAFETY: as above.
 unsafe impl Sync for Shadow {}
 
+#[derive(Default)]
+struct HeapRefresh(AtomicU64);
+
+impl HeapRefresh {
+    fn claim(&self, frame: u64) -> bool {
+        // Frame zero is valid. Store the next frame so zero still means unused.
+        let next = frame + 1;
+        self.0
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |seen| (seen < next).then_some(next))
+            .is_ok()
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn whole_heap_refresh_follows_the_copy_lifetime_and_rejects_stale_passes() {
+    let copy = HeapRefresh::default();
+    assert!(copy.claim(0));
+    assert!(!copy.claim(0));
+    assert!(copy.claim(2));
+    assert!(!copy.claim(1));
+    assert!(!copy.claim(2));
+    assert!(copy.claim(3));
+    assert!(HeapRefresh::default().claim(3));
+}
+
 impl Shadow {
     /// The host GPU address of a title address inside the buffer.
     pub(crate) fn gpu(&self, address: u64) -> u64 {
@@ -1782,7 +1810,12 @@ impl Shadow {
         self.watched.load(Ordering::Relaxed) == NOT_WATCHED
     }
 
+    pub(crate) fn needs_heap_refresh(&self, frame: u64) -> bool {
+        !self.unwatched() || self.heap_refresh.claim(frame)
+    }
+
     /// The copy's own number (see the field).
+    #[cfg(feature = "diagnostics")]
     pub(crate) fn id(&self) -> u64 {
         self.id
     }
@@ -1942,6 +1975,7 @@ impl Shadow {
             len,
             copied: Mutex::new(vec![0; pages as usize]),
             watched: AtomicU8::new(0),
+            heap_refresh: HeapRefresh::default(),
             pending: Mutex::default(),
             flights: Mutex::default(),
             before: Mutex::default(),

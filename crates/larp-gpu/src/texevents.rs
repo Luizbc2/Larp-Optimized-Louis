@@ -95,6 +95,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+pub(crate) mod ahead;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -432,7 +433,8 @@ pub(crate) struct Hosted {
     title: [u32; 14],
     /// The texture and its bytes on the card, once made; `None` inside:
     /// the host had no memory for it.
-    made: OnceLock<Option<(ID3D12Resource, u64)>>,
+    made: once_cell::sync::OnceCell<Option<(ID3D12Resource, u64)>>,
+    ahead_bytes: AtomicU64,
     /// The kind of event that made it (not [`AGAIN`]), or [`MIP_HANDLE`].
     kind: usize,
     /// It has had a drain: it is in the shader-read state.
@@ -508,11 +510,16 @@ impl Hosted {
     /// description is no texture's.
     fn make(shape: &Shape, kind: usize) -> Option<Hosted> {
         crate::host::host()?;
-        let desc = crate::resource::placed_host_desc(&shape.desc)?;
+        Self::from_title(shape.desc, kind)
+    }
+
+    fn from_title(title: [u32; 14], kind: usize) -> Option<Hosted> {
+        let desc = crate::resource::placed_host_desc(&title)?;
         Some(Hosted {
             desc,
-            title: shape.desc,
-            made: OnceLock::new(),
+            title,
+            made: Default::default(),
+            ahead_bytes: AtomicU64::new(0),
             kind,
             ready: AtomicBool::new(false),
             sent: AtomicU64::new(0),
@@ -523,6 +530,11 @@ impl Hosted {
             #[cfg(feature = "diagnostics")]
             present: std::sync::atomic::AtomicU32::new(crate::texlevels::NEVER_READ),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_bc7() -> Arc<Self> {
+        Arc::new(Self::from_title([3,0,0,0,128,0,128,65537,98,1,0,0,0,0], MIP_HANDLE).unwrap())
     }
 
     /// For the levels of a mip handle's `shape` (`crate::mips`): described,
@@ -572,7 +584,7 @@ impl Hosted {
     /// that asks while another makes it waits for that one's). `None`:
     /// the host had no memory for it, and has none at any later ask.
     pub(crate) fn texture(&self, by: Maker) -> Option<&ID3D12Resource> {
-        self.made
+        let made = self.made
             .get_or_init(|| {
                 let _zone = larp_tracy::zone!("texture events: a host texture for the placement");
                 let host = crate::host::host()?;
@@ -580,35 +592,39 @@ impl Hosted {
                     NOT_MADE.fetch_add(1, Relaxed);
                     return None;
                 };
-                // SAFETY: plain queries on a live resource and device.
-                let (made, bytes) = unsafe {
-                    let made = texture.GetDesc();
-                    (made, host.device.GetResourceAllocationInfo(0, &[made]).SizeInBytes)
-                };
-                // What the footprints go by ([`footprints`]).
-                let d = &self.desc;
-                let unlike = (made.Dimension, made.Width, made.Height, made.DepthOrArraySize, made.MipLevels)
-                    != (d.Dimension, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels)
-                    || (made.Format, made.SampleDesc.Count) != (d.Format, d.SampleDesc.Count);
-                if unlike && MADE_UNLIKE.fetch_add(1, Relaxed) == 0 {
-                    tracing::error!(
-                        ?made,
-                        described = ?d,
-                        "texture events: a host texture was made with another description than the one its levels' \
-                         footprints were worked out from (said once; counted)"
-                    );
-                }
-                ALIVE[0].fetch_add(1, Relaxed);
-                ALIVE[1].fetch_add(bytes, Relaxed);
-                let sized = &ALIVE_BY[size_class(bytes)];
-                sized[0].fetch_add(1, Relaxed);
-                sized[1].fetch_add(bytes, Relaxed);
-                MADE[self.kind].fetch_add(1, Relaxed);
-                MADE_BY[by as usize].fetch_add(1, Relaxed);
-                Some((texture, bytes))
-            })
-            .as_ref()
-            .map(|(texture, _)| texture)
+                Some(self.account_texture(host, texture, by))
+            });
+        self.claim_ahead();
+        made.as_ref().map(|(texture, _)| texture)
+    }
+
+    fn account_texture(&self, host: &crate::host::Host, texture: ID3D12Resource, by: Maker) -> (ID3D12Resource, u64) {
+        // SAFETY: plain queries on a live resource and device.
+        let (made, bytes) = unsafe {
+            let made = texture.GetDesc();
+            (made, host.device.GetResourceAllocationInfo(0, &[made]).SizeInBytes)
+        };
+        // What the footprints go by ([`footprints`]).
+        let d = &self.desc;
+        let unlike = (made.Dimension, made.Width, made.Height, made.DepthOrArraySize, made.MipLevels)
+            != (d.Dimension, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels)
+            || (made.Format, made.SampleDesc.Count) != (d.Format, d.SampleDesc.Count);
+        if unlike && MADE_UNLIKE.fetch_add(1, Relaxed) == 0 {
+            tracing::error!(
+                ?made,
+                described = ?d,
+                "texture events: a host texture was made with another description than the one its levels' \
+                 footprints were worked out from (said once; counted)"
+            );
+        }
+        ALIVE[0].fetch_add(1, Relaxed);
+        ALIVE[1].fetch_add(bytes, Relaxed);
+        let sized = &ALIVE_BY[size_class(bytes)];
+        sized[0].fetch_add(1, Relaxed);
+        sized[1].fetch_add(bytes, Relaxed);
+        MADE[self.kind].fetch_add(1, Relaxed);
+        MADE_BY[by as usize].fetch_add(1, Relaxed);
+        (texture, bytes)
     }
 
     /// The texture if it was made.
@@ -664,6 +680,7 @@ impl Hosted {
 
 impl Drop for Hosted {
     fn drop(&mut self) {
+        self.claim_ahead();
         // (One that left before any needed it was never made.)
         let Some(Some((texture, bytes))) = self.made.take() else { return };
         ALIVE[0].fetch_sub(1, Relaxed);
@@ -1014,6 +1031,9 @@ struct Queue {
     /// Upload bytes waiting.
     bytes: u64,
     arena: Option<Arena>,
+    spares: Vec<Arena>,
+    making: bool,
+    prefetch_attempted: bool,
     /// Uploads into title texture objects' host copies (the video planes),
     /// in event order, their bytes taken at the event ([`take_objects`]).
     objects: Vec<ObjectUpload>,
@@ -1097,29 +1117,209 @@ impl Queue {
     }
 }
 
-/// `len` bytes of upload memory cut under `QUEUE`, and `then` run on the
-/// queue with the cut in the same lock section. `may` decides under the
-/// lock whether to cut at all (`None` if not).
-///
-/// `QUEUE` protects the queue only: memory to be made (a new arena, or a
-/// buffer of its own over [`OWN_UPLOAD`]) is made with the lock let go
-/// ([`make_upload`]), so that the drains are not held up by a creation;
-/// then the lock is taken again, `may` decided again, and the cut made
-/// with the new memory, which replaces the arena only if it still lacks
-/// room (another cut may have made one meanwhile; the spare is let go after
-/// the lock).
+static QUEUE: Mutex<Option<Queue>> = Mutex::new(None);
+
+// Shared upload allocation from LARP AMD 4.7.1, with one spare on this
+// memory profile. A shortage of RAM never prevents an on-demand allocation.
+fn upload_sharing() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_UPLOAD_ARENA_SHARED")
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off")))
+}
+
+fn can_prefetch(free: Option<(u64, u64)>) -> bool {
+    matches!(free, Some((ram, commit)) if ram >= (2 << 30) + ARENA && commit >= (4 << 30) + ARENA)
+}
+
+#[cfg(test)]
+mod shared_upload_tests {
+    use super::*;
+
+    #[test]
+    fn spare_limit_and_pressure_only_throttle_prefetch() {
+        assert!(!can_prefetch(None));
+        assert!(!can_prefetch(Some((2 << 30, 8 << 30))));
+        assert!(!can_prefetch(Some((8 << 30, 4 << 30))));
+        assert!(can_prefetch(Some((3 << 30, 5 << 30))));
+        assert!(!ahead(Some(ARENA / 4), 0, false));
+        assert!(ahead(Some(ARENA / 4 + 1), 0, false));
+        assert!(!ahead(Some(ARENA), 1, false));
+        assert!(!ahead(Some(ARENA), 0, true));
+        assert_eq!(short(1, true, false), Short::Spare);
+        assert_eq!(short(0, true, false), Short::Wait);
+        assert_eq!(short(0, true, true), Short::Make);
+        assert_eq!(short(0, false, false), Short::Make);
+    }
+
+    #[test]
+    #[ignore = "requires an isolated D3D12 process"]
+    fn simultaneous_uploads_never_overlap() {
+        crate::host::host().expect("native host");
+        let start = std::sync::Barrier::new(4);
+        let mut cuts = std::thread::scope(|scope| {
+            (0..4).map(|_| scope.spawn(|| {
+                start.wait();
+                (0..24).map(|_| {
+                    let (buffer, at, ptr) = upload_memory(1024 * 1024 - 1).expect("upload");
+                    assert!(!ptr.is_null());
+                    assert_eq!(at % PLACEMENT, 0);
+                    (buffer, at)
+                }).collect::<Vec<_>>()
+            })).collect::<Vec<_>>().into_iter()
+                .flat_map(|worker| worker.join().unwrap()).collect::<Vec<_>>()
+        });
+        use windows::core::Interface;
+        cuts.sort_by_key(|(b, at)| (b.as_raw() as usize, *at));
+        assert_eq!(cuts.len(), 96);
+        for pair in cuts.windows(2) {
+            if pair[0].0.as_raw() == pair[1].0.as_raw() {
+                assert!(pair[0].1 + (1 << 20) <= pair[1].1);
+            }
+        }
+        let buffers = cuts.chunk_by(|a,b| a.0.as_raw() == b.0.as_raw()).count();
+        println!("96 one-MiB reservations, {buffers} distinct buffers");
+        assert_eq!(buffers, 3);
+        assert!(with_queue(|q| q.spares.len() <= SPARES));
+        assert!(upload_then(1024, |_| false, |_, _| panic!("cancelled reservation")).is_none());
+    }
+}
+
+/// Spare arenas kept at most ([`Queue::spares`]): each holds 32 MiB of a
+/// heap of upload memory.
+const SPARES: usize = 1;
+/// How long a cut short of room waits for another thread's arena before it
+/// makes one itself (a creation that never ends must not stop the uploads).
+const ARENA_WAIT: std::time::Duration = std::time::Duration::from_millis(2);
+
+/// What a cut short of arena room does ([`upload_then`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Short {
+    /// Installs a spare arena.
+    Spare,
+    /// Waits for the arena another thread is making.
+    Wait,
+    /// Makes the arena itself (and says so in [`Queue::making`]).
+    Make,
+}
+
+/// [`Short`] for a queue with `spares` spare arenas, an arena being made
+/// or not, after a wait that `waited_out` or not.
+fn short(spares: usize, making: bool, waited_out: bool) -> Short {
+    if spares > 0 {
+        Short::Spare
+    } else if making && !waited_out {
+        Short::Wait
+    } else {
+        Short::Make
+    }
+}
+
+/// Begin refilling at one quarter of an arena. Once there is a spare,
+/// top up to the limit regardless of the current cut position.
+fn ahead(used: Option<u64>, spares: usize, making: bool) -> bool {
+    if making || spares >= SPARES {
+        return false;
+    }
+    used.is_some_and(|used| spares > 0 || used > ARENA / 4)
+}
+
+impl Queue {
+    fn make_ahead(&mut self) -> bool {
+        let go = !self.prefetch_attempted
+            && ahead(self.arena.as_ref().map(|a| a.used), self.spares.len(), self.making);
+        if go {
+            self.prefetch_attempted = true;
+            self.making = true;
+        }
+        go
+    }
+
+    /// An arena made ([`make_upload`]) kept as a spare; one past
+    /// [`SPARES`] is handed back, to be let go after the lock.
+    fn keep_spare(&mut self, arena: Arena) -> Option<Arena> {
+        if self.spares.len() < SPARES {
+            self.spares.push(arena);
+            None
+        } else {
+            Some(arena)
+        }
+    }
+}
+
+/// Woken when an arena being made ([`Queue::making`]) is there or failed.
+static ARENA_MADE: std::sync::Condvar = std::sync::Condvar::new();
+
+/// Reserve and publish an upload under one lock. Driver calls happen
+/// outside it. After each unlock, recheck both the caller's condition and
+/// the available space. An oversized upload always gets its own buffer.
 fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut Queue, Cut) -> R) -> Option<R> {
-    let want = {
-        let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let shared = upload_sharing();
+    let mut waiting = None;
+    // COM releases can enter the driver. Retire arenas after unlocking.
+    let mut gone: Vec<Arena> = Vec::new();
+    let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let want = loop {
         let q = g.get_or_insert_with(Queue::default);
         if !may(q) {
+            drop(g);
+            drop(gone);
             return None;
         }
         match q.cut(len, None) {
-            Ok((cut, _)) => return Some(then(q, cut)),
-            Err(want) => want,
+            Ok((cut, _)) => {
+                let ahead = shared && q.make_ahead();
+                let r = then(q, cut);
+                drop(g);
+                drop(gone);
+                if ahead {
+                    make_ahead();
+                }
+                return Some(r);
+            }
+            Err(want @ Want::Own(_)) => break want,
+            Err(want) if !shared => break want,
+            Err(Want::Arena) => match short(
+                q.spares.len(),
+                q.making,
+                waiting.get_or_insert_with(std::time::Instant::now).elapsed() >= ARENA_WAIT,
+            ) {
+                Short::Spare => {
+                    let spare = q.spares.pop().expect("a spare arena");
+                    gone.extend(q.arena.replace(spare));
+                    q.prefetch_attempted = false;
+                }
+                Short::Wait => {
+                    g = ARENA_MADE
+                        .wait_timeout(g, ARENA_WAIT.saturating_sub(waiting.as_ref().unwrap().elapsed()))
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0;
+                }
+                Short::Make => {
+                    // Waited out another's making: this one is made beside
+                    // it, and `making` stays the other's.
+                    let mine = !q.making;
+                    q.making = true;
+                    drop(g);
+                    let made = make_upload(Want::Arena);
+                    g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                    let q = g.get_or_insert_with(Queue::default);
+                    if mine {
+                        q.making = false;
+                    }
+                    let Some(Made::Arena(arena)) = made else {
+                        ARENA_MADE.notify_all();
+                        drop(g);
+                        drop(gone);
+                        return None;
+                    };
+                    gone.extend(q.keep_spare(arena));
+                    ARENA_MADE.notify_all();
+                }
+            },
         }
     };
+    drop(g);
+    drop(gone);
     let made = make_upload(want)?;
     let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let q = g.get_or_insert_with(Queue::default);
@@ -1135,7 +1335,43 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
     Some(r)
 }
 
-static QUEUE: Mutex<Option<Queue>> = Mutex::new(None);
+/// Makes the next arena on the arena thread (started at the first), kept as
+/// a spare ([`Queue::spares`]); [`Queue::making`] is set by the caller and
+/// cleared here. Without the thread, nothing is made ahead.
+fn make_ahead() {
+    static THREAD: OnceLock<Option<std::sync::mpsc::SyncSender<()>>> = OnceLock::new();
+    let thread = THREAD.get_or_init(|| {
+        let (send, receive) = std::sync::mpsc::sync_channel::<()>(1);
+        let work = move || {
+            crate::host::frame_thread();
+            for () in receive {
+                let made = can_prefetch(crate::host::memory_headroom()).then(|| make_upload(Want::Arena)).flatten();
+                let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                let q = g.get_or_insert_with(Queue::default);
+                q.making = false;
+                let extra = match made {
+                    Some(Made::Arena(arena)) => q.keep_spare(arena),
+                    _ => None,
+                };
+                drop(g);
+                ARENA_MADE.notify_all();
+                drop(extra);
+            }
+        };
+        match std::thread::Builder::new().name("larp-upload-arenas".into()).spawn(work) {
+            Ok(_) => Some(send),
+            Err(e) => {
+                tracing::warn!("texture events: no arena thread, arenas are made when one runs out: {e}");
+                None
+            }
+        }
+    });
+    let sent = thread.as_ref().is_some_and(|send| send.try_send(()).is_ok());
+    if !sent {
+        with_queue(|q| q.making = false);
+        ARENA_MADE.notify_all();
+    }
+}
 
 fn with_queue<R>(f: impl FnOnce(&mut Queue) -> R) -> R {
     let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());

@@ -12,7 +12,8 @@ const RECOVER: Duration = Duration::from_secs(3);
 const MAX_SAMPLE_GAP: Duration = Duration::from_secs(1);
 const SEVERE_HEADROOM: u64 = 288 << 20;
 const SEVERE_RECOVERY_HEADROOM: u64 = 480 << 20;
-const FULL_RECOVERY_MARGIN: u64 = 384 << 20;
+const MODERATE_HEADROOM: u64 = 512 << 20;
+const FULL_RECOVERY_HEADROOM: u64 = 736 << 20;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
@@ -101,11 +102,12 @@ impl TexturePressure {
             return (Level::Severe, ENTER_SEVERE);
         }
 
-        let target = memory.target();
+        // The heap growth target includes a reserve for future placements.
+        // Exhausting that reserve alone should not shrink visible detail.
         match self.level {
-            Level::Full if memory.used >= target => (Level::Moderate, ENTER_MODERATE),
+            Level::Full if headroom <= MODERATE_HEADROOM => (Level::Moderate, ENTER_MODERATE),
             Level::Severe if headroom >= SEVERE_RECOVERY_HEADROOM => (Level::Moderate, RECOVER),
-            Level::Moderate if memory.used <= target.saturating_sub(FULL_RECOVERY_MARGIN) => {
+            Level::Moderate if headroom >= FULL_RECOVERY_HEADROOM => {
                 (Level::Full, RECOVER)
             }
             current => (current, Duration::ZERO),
@@ -113,10 +115,18 @@ impl TexturePressure {
     }
 }
 
-/// Scale the title's squared distance. Factors of two and four keep about
-/// 71% and 50% of each band's radius. The nearest textures can use full detail.
+/// Scale squared distance. Preserve 89% of each radius under moderate pressure.
 pub fn texture_distance_scale() -> f32 {
-    f32::from(PRESSURE.load(Relaxed))
+    match PRESSURE.load(Relaxed) {
+        2 => 1.25,
+        4 => 4.0,
+        _ => 1.0,
+    }
+}
+
+/// The same hysteresis protects the idle cache when the driver runs out of room.
+pub(crate) fn severe_texture_pressure() -> bool {
+    PRESSURE.load(Relaxed) == Level::Severe as u8
 }
 
 #[cfg(test)]
@@ -151,14 +161,29 @@ mod tests {
         }
         assert_eq!(
             sample(&mut pressure, now + SAMPLE * 3, memory(10857, 10281)),
-            Some(Level::Moderate)
+            None
         );
         for i in 4..20 {
             assert_eq!(
-                sample(&mut pressure, now + SAMPLE * i, memory(10857, 10281)),
+                sample(&mut pressure, now + SAMPLE * i, memory(10962, 10313)),
                 None
             );
         }
+        assert_eq!(pressure.level, Level::Full);
+    }
+
+    #[test]
+    fn moderate_recovers_with_the_headroom_seen_near_the_end_of_the_drive() {
+        let now = Instant::now();
+        let mut pressure = TexturePressure::default();
+        for i in 0..=3 {
+            sample(&mut pressure, now + SAMPLE * i, memory(10962, 10460));
+        }
+        assert_eq!(pressure.level, Level::Moderate);
+        for i in 4..=16 {
+            sample(&mut pressure, now + SAMPLE * i, memory(10962, 10154));
+        }
+        assert_eq!(pressure.level, Level::Full);
     }
 
     #[test]

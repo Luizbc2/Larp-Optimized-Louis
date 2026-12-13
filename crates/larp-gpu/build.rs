@@ -53,6 +53,19 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
+    if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("x86_64") {
+        println!("cargo:rerun-if-changed=veyra");
+        println!("cargo:rustc-link-lib=bcrypt");
+        cc::Build::new()
+            .cpp(true)
+            .std("c++20")
+            .define("NOMINMAX", None)
+            .flag_if_supported("/EHsc")
+            .include("veyra/include")
+            .files(["veyra/src/base/FileIdentity.cpp", "veyra/src/base/ThunkHook.cpp",
+                "veyra/src/gfx/XessMfgUnlock.cpp", "veyra/src/gfx/XessPacing.cpp", "veyra/bridge.cpp"])
+            .compile("louis_xess_three");
+    }
     cc::Build::new()
         .cpp(true)
         .std("c++17")

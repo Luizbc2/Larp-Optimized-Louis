@@ -3334,6 +3334,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             if updating && m.get(&job.dest).is_some_and(Structure::resized) {
                 C[C_UPDATE_RESIZED].fetch_add(1, Ordering::Relaxed);
             }
+            // An in-place update retains the original size query. Preserve
+            // eligibility with it (AMD 4.7 / VODKA), never on a fresh build.
+            let compactable = retain_compaction(compactable, updating, m.get(&job.dest).is_some_and(|s| s.compactable));
             let (compacted, updated) =
                 if updating { (m.get(&job.dest).and_then(|s| s.compacted.clone()), slot) } else { (slot, None) };
             put(
@@ -3479,6 +3482,19 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
 
 /// D3D12's (and the title's build descriptions') `ALLOW_COMPACTION` build flag.
 const ALLOW_COMPACTION: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION.0 as u32;
+
+fn retain_compaction(requested: bool, updating: bool, previous: bool) -> bool {
+    requested || (updating && previous)
+}
+
+#[cfg(test)]
+#[test]
+fn only_valid_updates_inherit_compaction() {
+    assert!(retain_compaction(true, false, false));
+    assert!(retain_compaction(false, true, true));
+    assert!(!retain_compaction(false, false, true));
+    assert!(!retain_compaction(false, true, false));
+}
 
 /// A [`PostBuild`] of `qwords` qwords, zeroed; `None` (counted: no buffer) when it cannot be
 /// made, and then the call's structures have no compacted size.

@@ -10,6 +10,11 @@ use windows::Win32::Graphics::Direct3D12::*;
 
 #[derive(Clone, Copy)]
 enum Command<'a> {
+    Detile {
+        into: usize,
+        subresource: u32,
+        prepared: &'a crate::detile_gpu::Prepared,
+    },
     Upload {
         into: usize,
         buffer: &'a ID3D12Resource,
@@ -27,7 +32,7 @@ type States = D3D12_RESOURCE_STATES;
 impl Command<'_> {
     fn access(&self) -> [(usize, States); 2] {
         match *self {
-            Self::Upload { into, .. } => [
+            Self::Upload { into, .. } | Self::Detile { into, .. } => [
                 (into, D3D12_RESOURCE_STATE_COPY_DEST),
                 (into, D3D12_RESOURCE_STATE_COPY_DEST),
             ],
@@ -86,7 +91,23 @@ impl Prepared<'_> {
         hosted: &'a Arc<Hosted>,
     ) -> Option<usize> {
         let key = Arc::as_ptr(hosted) as usize;
-        *by_image.entry(key).or_insert_with(|| {
+        // Tiny drains can stay entirely on the stack. Once we switch to
+        // the map, seed it with every previously resolved image.
+        let small = images.len() < 8;
+        if small {
+            if let Some(index) = hosts.iter().position(|h| std::ptr::eq(*h, hosted.as_ref())) {
+                return Some(index);
+            }
+        } else {
+            if by_image.is_empty() {
+                by_image.reserve(16);
+                for (index, h) in hosts.iter().enumerate() {
+                    by_image.insert(std::ptr::from_ref(*h) as usize, Some(index));
+                }
+            }
+            if let Some(index) = by_image.get(&key) { return *index; }
+        }
+        let result = (|| {
             // A texture the host had no memory for has no copy or state.
             let texture = hosted.texture(Maker::Drain)?;
             let state = if hosted.ready() {
@@ -102,7 +123,11 @@ impl Prepared<'_> {
             });
             hosts.push(hosted);
             Some(index)
-        })
+        })();
+        if !small {
+            by_image.insert(key, result);
+        }
+        result
     }
 }
 
@@ -115,6 +140,11 @@ impl<'a> Prepared<'a> {
         for op in ops {
             let mut find = |hosted| Self::find(&mut images, &mut hosts, &mut by_image, hosted);
             match op {
+                Op::GpuUpload { into, subresource, prepared } => {
+                    if let Some(into) = find(into) {
+                        commands.push(Command::Detile { into, subresource: *subresource, prepared });
+                    }
+                }
                 Op::Upload {
                     into,
                     buffer,
@@ -175,6 +205,22 @@ impl<'a> Prepared<'a> {
             hosted.drained();
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) fn record_test_detile(
+    list: &ID3D12GraphicsCommandList,
+    texture: &ID3D12Resource,
+    prepared: &crate::detile_gpu::Prepared,
+) {
+    let mut images = [Image {
+        texture,
+        rest: D3D12_RESOURCE_STATE_COPY_SOURCE,
+        access: Access { state: D3D12_RESOURCE_STATE_COPY_DEST, batch: None },
+    }];
+    let commands = [Command::Detile { into: 0, subresource: 0, prepared }];
+    let stats = record(list, &mut images, &commands);
+    assert_eq!(stats.transitions, 4);
 }
 
 fn record(
@@ -242,6 +288,27 @@ fn record_copies(
     record_barriers(list, barriers, stats);
     for command in commands {
         match *command {
+            Command::Detile { into, subresource, prepared } => {
+                let destination = subresource_location(images[into].texture, subresource);
+                let source = D3D12_TEXTURE_COPY_LOCATION {
+                    // SAFETY: the command borrows the buffer until mips_send retires the lease.
+                    pResource: unsafe { std::mem::transmute_copy(&prepared.output) },
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: prepared.footprint },
+                };
+                // SAFETY: the dedicated DIRECT list has the destination in COPY_DEST.
+                // Restore the scratch state before the next command uses another range.
+                unsafe {
+                    crate::detile_gpu::record(list, prepared);
+                    list.CopyTextureRegion(&destination, 0, 0, 0, &source, None);
+                    list.ResourceBarrier(&[transition(
+                        &prepared.output, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON,
+                    )]);
+                }
+                stats.transitions += 3;
+                stats.barrier_calls += 3;
+                stats.unbatched_calls += 3;
+            }
             Command::Upload {
                 into,
                 buffer,
@@ -324,6 +391,23 @@ pub(super) fn report() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires an isolated D3D12 device"]
+    fn tiny_and_large_batches_share_each_texture_once() {
+        let _host = crate::host::host().unwrap();
+        let hosts: Vec<_> = (0..32).map(|_| Hosted::test_bc7()).collect();
+        for count in [1, 7, 8, 9, 16, 32] {
+            let ops: Vec<_> = hosts[..count].iter().chain(hosts[..count].iter().rev())
+                .map(|h| Op::Shows { handle: 0, hosted: h.clone() }).collect();
+            let batch = Prepared::new(&ops);
+            assert_eq!(batch.images.len(), count);
+            assert_eq!(batch.hosts.len(), count);
+            for (got, expected) in batch.hosts.iter().zip(&hosts) {
+                assert!(std::ptr::eq(*got, expected.as_ref()));
+            }
+        }
+    }
 
     #[test]
     fn a_copy_source_transition_waits_for_the_earlier_upload() {

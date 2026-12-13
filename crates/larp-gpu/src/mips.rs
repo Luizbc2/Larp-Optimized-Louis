@@ -53,8 +53,8 @@
 //! (tiled) one, which Direct3D 12 guarantees at this layer's floor only for
 //! a single 2D texture (an array or cube with a full chain needs tier 4, a
 //! volume tier 3; vkd3d-proton refuses the same). One path serves every
-//! kind. The bytes are detiled on the CPU: detiling on the card would save
-//! the CPU's second pass over them, not the buffer.
+//! kind. Eligible streamed BC levels are detiled on the graphics queue.
+//! CPU images, loaded objects and hash checks keep the CPU path.
 //!
 //! **Completion.** A buffer's bytes land in pieces (a read is cut into
 //! requests that finish on several workers in any order): each request
@@ -433,6 +433,41 @@ struct Buffer {
 struct Memory {
     at: *mut u8,
     len: usize,
+    cap: usize,
+}
+
+// LARP AMD 4.7.1 / VODKA a3afc7a. Only successful, fully covered reads
+// are consumed. DirectStorage clears every short destination's tail.
+const MIN_READ: usize = 4096;
+const READ_CLASSES: usize = 10;
+const FREE_LIMIT: usize = 16 << 20;
+struct ReadPool {
+    free: [Vec<Box<[u8]>>; READ_CLASSES],
+    bytes: usize,
+    limited: bool,
+}
+static READ_POOL: Mutex<ReadPool> = Mutex::new(ReadPool {
+    free: [const { Vec::new() }; READ_CLASSES],
+    bytes: 0,
+    limited: false,
+});
+
+fn read_class(len: usize) -> Option<(usize, usize)> {
+    let cap = len.max(MIN_READ).checked_next_power_of_two()?;
+    let i = (cap.trailing_zeros() - MIN_READ.trailing_zeros()) as usize;
+    (i < READ_CLASSES).then_some((i, cap))
+}
+
+/// Follow DirectStorage's existing pressure signal. Discard outside the pool lock.
+pub fn limit_read_pool(limited: bool) {
+    let mut pool = READ_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    pool.limited = limited;
+    if limited {
+        pool.bytes = 0;
+        let release = std::mem::take(&mut pool.free);
+        drop(pool);
+        drop(release);
+    }
 }
 
 // SAFETY: plain heap memory, written by the storage workers through their
@@ -442,10 +477,19 @@ unsafe impl Send for Memory {}
 unsafe impl Sync for Memory {}
 
 impl Memory {
-    /// `len` zeroed bytes.
-    fn zeroed(len: usize) -> Arc<Memory> {
-        let at = Box::into_raw(vec![0u8; len].into_boxed_slice()).cast::<u8>();
-        Arc::new(Memory { at, len })
+    fn for_read(len: usize) -> Arc<Memory> {
+        let mut cap = len;
+        let reused = read_class(len).and_then(|(i, size)| {
+            let mut pool = READ_POOL.lock().unwrap_or_else(|e| e.into_inner());
+            if pool.limited { return None; }
+            cap = size;
+            let bytes = pool.free[i].pop()?;
+            pool.bytes -= size;
+            Some(bytes)
+        });
+        let block = reused.unwrap_or_else(|| vec![0u8; cap].into_boxed_slice());
+        let at = Box::into_raw(block).cast::<u8>();
+        Arc::new(Memory { at, len, cap })
     }
 
     /// The bytes, to read.
@@ -454,15 +498,22 @@ impl Memory {
     /// Every byte has landed: no request writes them but one that brings
     /// bytes already landed again (said, [`OUTSIDE`]).
     unsafe fn bytes(&self) -> &[u8] {
-        // SAFETY: `zeroed`'s allocation, live while `self` is; the caller's.
+        // SAFETY: for_read's allocation is live and its first len bytes have landed.
         unsafe { std::slice::from_raw_parts(self.at, self.len) }
     }
 }
 
 impl Drop for Memory {
     fn drop(&mut self) {
-        // SAFETY: the box `zeroed` made, freed only here.
-        drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(self.at, self.len)) });
+        // SAFETY: recover the original full box only after the final hold is gone.
+        let block = unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(self.at, self.cap)) };
+        if let Some((i, size)) = read_class(self.cap) && size == self.cap {
+            let mut pool = READ_POOL.lock().unwrap_or_else(|e| e.into_inner());
+            if !pool.limited && pool.bytes + size <= FREE_LIMIT && pool.free[i].len() < 64 {
+                pool.free[i].push(block);
+                pool.bytes += size;
+            }
+        }
     }
 }
 
@@ -522,6 +573,7 @@ pub(crate) enum Op {
     /// Detiled levels into a change's texture: per subresource, the
     /// footprint of its bytes in `buffer`.
     Upload { into: Arc<Hosted>, buffer: ID3D12Resource, copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> },
+    GpuUpload { into: Arc<Hosted>, subresource: u32, prepared: Box<crate::detile_gpu::Prepared> },
     /// Levels a change keeps, from the texture the handle showed into the
     /// change's: (source subresource, destination subresource).
     Copy { from: Arc<Hosted>, into: Arc<Hosted>, subresources: Vec<(u32, u32)> },
@@ -541,7 +593,17 @@ fn queue(ops: impl IntoIterator<Item = Op>) {
 
 /// What waits for the submission about to start, in order.
 pub(crate) fn take() -> Vec<Op> {
-    std::mem::take(&mut *OPS.lock().unwrap_or_else(|e| e.into_inner()))
+    let ops = std::mem::take(&mut *OPS.lock().unwrap_or_else(|e| e.into_inner()));
+    if ops.len() >= 64 {
+        // The drain resolves front to back. Let one helper start at the far end.
+        for op in ops.iter().rev().take(ops.len() / 2).take(128) {
+            match op {
+                Op::Upload { into, .. } | Op::GpuUpload { into, .. } | Op::Copy { into, .. } => into.ahead(true),
+                Op::Shows { .. } => {}
+            }
+        }
+    }
+    ops
 }
 
 /// The record of `handle`, or the premise its use breaks: not of a
@@ -577,6 +639,9 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
         Some((hosted, hashes)) => (Some(hosted), true, hashes),
         None => (shape.as_deref().and_then(Hosted::for_handle), false, None),
     };
+    if !found && let Some(h) = &hosted {
+        h.ahead(false);
+    }
     if shape.is_none() {
         premise(PLACE, || {
             format!(
@@ -728,6 +793,7 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
     }
     add(READS, 1);
     add(READ_BYTES, len);
+    let memory = Memory::for_read(len as usize);
     with_mips(|m| {
         let mut check = None;
         let change = match mip_record(m, handle) {
@@ -779,7 +845,6 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
                 }
             }
         };
-        let memory = Memory::zeroed(len as usize);
         let at = memory.at;
         m.buffers.insert(
             at as usize,
@@ -1110,8 +1175,8 @@ pub fn landed(into: Destination, ok: bool) {
     with_mips(|m| {
         let Ok(r) = record_in(&mut m.slots, handle) else { return };
         // Queued under the handles' lock, before a completion it allows.
-        if let Some(upload) = d.upload {
-            queue([upload]);
+        if !d.gpu.is_empty() || d.upload.is_some() {
+            queue(d.gpu.into_iter().chain(d.upload));
         }
         for (slice, image) in d.cpu {
             r.cpu_slices.insert(slice, image);
@@ -1130,9 +1195,25 @@ pub fn landed(into: Destination, ok: bool) {
 /// `D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT`.
 const PLACEMENT: u64 = 512;
 
+/// A BC7 256x256 mip (64 KiB) cost the same to stage as to detile on
+/// the 5600X before dispatch overhead. Use the next size class and up.
+fn offload_streamed_level(row_bytes: u64, rows: u32) -> bool {
+    row_bytes.saturating_mul(u64::from(rows)) >= 128 * 1024
+}
+
+#[cfg(test)]
+#[test]
+fn gpu_threshold_uses_unpadded_mip_bytes() {
+    assert!(!offload_streamed_level(1024, 64));
+    assert!(!offload_streamed_level(1023, 128));
+    assert!(offload_streamed_level(1024, 128));
+    assert!(offload_streamed_level(4096, 256));
+}
+
 /// What a buffer's detiling made.
 struct Detiled {
     upload: Option<Op>,
+    gpu: Vec<Op>,
     /// The upload memory's mapping, from the start of its buffer (the
     /// footprints' offsets are from there): null with no upload.
     base: *const u8,
@@ -1275,6 +1356,7 @@ fn detile(
     let _zone = larp_tracy::zone!("mips: detile a read");
     let mut d = Detiled {
         upload: None,
+        gpu: Vec::new(),
         base: std::ptr::null(),
         done: Vec::new(),
         misplaced: false,
@@ -1316,6 +1398,8 @@ fn detile(
     // Each piece's footprint in the upload memory, from its start.
     let mut parts = Vec::with_capacity(pieces.len());
     let mut total = 0u64;
+    // Only the ordinary streaming path can give up its linear CPU copy.
+    let gpu = count == DETILED_BYTES && !cpu && !hashes && crate::detile_gpu::enabled();
     for &(level, slice) in &pieces {
         let Some(sub) = subresource(shape, hosted, level, slice) else {
             d.misplaced = true;
@@ -1325,6 +1409,24 @@ fn detile(
             d.misplaced = true;
             continue;
         };
+        // Cut GPU parts before sizing the CPU buffer. If the shared scratch
+        // is exhausted only the remaining parts fall back to CPU work.
+        if gpu && offload_streamed_level(row_bytes, rows) && let Some(prepared) = (|| {
+            let mip = level - shift;
+            let m = layout.mips.get(mip as usize)?;
+            if rows != m.height || row_bytes != u64::from(m.width) * u64::from(layout.desc.element_bytes) {
+                return None;
+            }
+            let (left, right) = place(layout, mip, slice);
+            let start = usize::try_from(left.checked_sub(offset)?).ok()?;
+            let stop = usize::try_from(right.checked_sub(offset)?).ok()?;
+            crate::detile_gpu::prepare(layout, mip, bytes.get(start..stop)?, f, n)
+        })() {
+            d.done.push((level, slice));
+            add(count, u64::from(f.Footprint.RowPitch) * u64::from(rows));
+            d.gpu.push(Op::GpuUpload { into: hosted.clone(), subresource: sub, prepared: Box::new(prepared) });
+            continue;
+        }
         total = total.next_multiple_of(PLACEMENT);
         f.Offset = total;
         total += n;
@@ -1707,7 +1809,10 @@ impl Store {
         // `LARP_KEPT_MIPS_MB`: no more than that kept, whatever the heaps'
         // free space says (it counts every pool's holes, which a texture of
         // another size does not fit: #889).
-        if let Some(cap) = kept_cap() {
+        // During sustained severe pressure, give the same budget controller
+        // room to retain visible mips by shedding the oldest idle ones first.
+        let cap = idle_limit(kept_cap(), f.budget.saturating_sub(f.used), crate::cardmem::severe_texture_pressure());
+        if let Some(cap) = cap {
             while self.kept_bytes > cap {
                 if self.drop_oldest(frame).is_none() {
                     break;
@@ -1753,6 +1858,48 @@ fn kept_cap() -> Option<u64> {
         }
         cap
     })
+}
+
+// Release idle detail before reducing visible detail. Respect a lower user cap.
+fn idle_limit(cap: Option<u64>, room: u64, severe: bool) -> Option<u64> {
+    if severe {
+        Some(cap.unwrap_or(u64::MAX).min(128 << 20))
+    } else {
+        cap.map(|max| max.min(room.saturating_sub(384 << 20).max(128 << 20)))
+    }
+}
+
+#[test]
+fn idle_detail_yields_to_visible_textures() {
+    let cap = Some(512 << 20);
+    assert_eq!(idle_limit(cap, 1024 << 20, false), cap);
+    assert_eq!(idle_limit(cap, 649 << 20, false), Some(265 << 20));
+    assert_eq!(idle_limit(cap, 277 << 20, true), Some(128 << 20));
+    assert_eq!(idle_limit(Some(0), 277 << 20, true), Some(0));
+    assert_eq!(idle_limit(None, 900 << 20, false), None);
+}
+
+#[test]
+fn recycled_read_memory_obeys_size_and_pressure() {
+    assert_eq!(read_class(4097), Some((1, 8192)));
+    assert_eq!(read_class(usize::MAX), None);
+    assert_eq!(read_class((2 << 20) + 1), None);
+    let buffer = Memory::for_read(4100);
+    let ptr = buffer.at;
+    let hold = buffer.clone();
+    drop(buffer);
+    let other = Memory::for_read(4100);
+    assert_ne!(other.at, ptr);
+    drop(hold);
+    let next = Memory::for_read(5000);
+    assert_eq!(next.at, ptr);
+    assert_eq!(next.len, 5000);
+    limit_read_pool(true);
+    drop(next);
+    drop(other);
+    assert_eq!(READ_POOL.lock().unwrap().bytes, 0);
+    assert_eq!(Memory::for_read(4100).cap, 4100);
+    limit_read_pool(false);
 }
 
 fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
@@ -1943,6 +2090,9 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
     let key = crate::resource::placed_desc_key(&l.desc);
     let shape = crate::texevents::handle_shape(&key, 0);
     let hosted = shape.as_deref().and_then(Hosted::for_loaded);
+    if let Some(h) = &hosted {
+        h.ahead(false);
+    }
     let texture = l.texture;
     let range = Range {
         kind: Kind::Whole,

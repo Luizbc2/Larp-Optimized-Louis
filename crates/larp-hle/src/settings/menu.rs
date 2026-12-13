@@ -152,6 +152,27 @@ fn close(s: &mut State) {
     overlay::hide();
 }
 
+fn xess_modes(three: bool) -> &'static [u32] {
+    if three { &[0, 2, 3] } else { &[0, 2] }
+}
+
+#[test]
+fn xess_session_choices_respect_provider_limit() {
+    assert_eq!(xess_modes(false), &[0, 2]);
+    assert_eq!(xess_modes(true), &[0, 2, 3]);
+    assert_eq!(xess_label(2), "XeSS 2x");
+    assert!(xess_label(3).contains("experimental"));
+    assert!(xess_label(3).len() + 4 <= (WHEN_AT - VALUE_AT) as usize);
+}
+
+fn xess_label(mode: u32) -> String {
+    match mode {
+        3 => "XeSS 3x (experimental)".into(),
+        0 => larp_core::i18n::text("menu.choice.off").to_owned(),
+        n => format!("XeSS {n}x"),
+    }
+}
+
 fn act_on(s: &mut State, act: u32) {
     let page = s.menu.page;
     let list = on_page(s, page);
@@ -159,6 +180,23 @@ fn act_on(s: &mut State, act: u32) {
     let Some(&o) = list.get(at) else { return };
     s.menu.note = None;
     if let Some(e) = s.menu.edit {
+        if s.opts[o].def.target == Target::FrameGeneration && larp_gpu::dlssfg::xess_control().is_some() {
+            let choices = xess_modes(larp_gpu::dlssfg::xess_three_available());
+            let n = choices.len();
+            if act & (UP | LEFT) != 0 {
+                s.menu.edit = Some((e + n - 1) % n);
+            } else if act & (DOWN | RIGHT) != 0 {
+                s.menu.edit = Some((e + 1) % n);
+            } else if act & CONFIRM != 0 {
+                s.menu.edit = None;
+                if !choices.get(e).is_some_and(|&mode| larp_gpu::dlssfg::select_xess(mode)) {
+                    s.menu.note = Some("XeSS mode unavailable.".to_owned());
+                }
+            } else if act & BACK != 0 {
+                s.menu.edit = None;
+            }
+            return;
+        }
         let n = s.opts[o].def.choices.len() + 1;
         if act & (UP | LEFT) != 0 {
             s.menu.edit = Some((e + n - 1) % n);
@@ -183,7 +221,11 @@ fn act_on(s: &mut State, act: u32) {
     } else if act & CONFIRM != 0 {
         let opt = &s.opts[o];
         match (opt.def.target, larp_gpu::dlssfg::xess_control()) {
-            (Target::FrameGeneration, Some(_)) => larp_gpu::dlssfg::toggle_xess(),
+            (Target::FrameGeneration, Some((multiplier, on))) => {
+                let current = if on { multiplier } else { 0 };
+                s.menu.edit = Some(xess_modes(larp_gpu::dlssfg::xess_three_available())
+                    .iter().position(|&mode| mode == current).unwrap_or(1));
+            }
             (Target::FrameGenerator, Some(_)) => {
                 s.menu.note = Some("Select another launcher to change the frame generator.".to_owned());
             }
@@ -393,8 +435,11 @@ fn show(s: &State) {
         let label_tone = if selected { Tone::Heading } else { Tone::Text };
         let mut spans = vec![span(LABEL_AT, setting_label(opt.def), label_tone)];
         match (opt.def.target, xess, &opt.env, s.menu.edit.filter(|_| selected)) {
-            (Target::FrameGeneration, Some((multiplier, on)), _, _) => {
-                let text = if on { format!("XeSS {multiplier}x") } else { larp_core::i18n::text("menu.choice.off").to_owned() };
+            (Target::FrameGeneration, Some((multiplier, on)), _, edit) => {
+                let text = match edit.and_then(|i| xess_modes(larp_gpu::dlssfg::xess_three_available()).get(i)) {
+                    Some(&mode) => format!("< {} >", xess_label(mode)),
+                    None => xess_label(if on { multiplier } else { 0 }),
+                };
                 spans.push(span(VALUE_AT, text, Tone::Value));
                 let (when, tone) = when_text(When::Now);
                 spans.push(span(WHEN_AT, when, tone));
@@ -436,7 +481,9 @@ fn show(s: &State) {
     let selected = list.get(at).map(|&o| &s.opts[o]);
     let mut about = selected.map_or_else(Vec::new, |o| {
         let about = match (o.def.target, xess) {
-            (Target::FrameGeneration, Some(_)) => "Press Enter or A to toggle XeSS frame generation for this session.",
+            (Target::FrameGeneration, Some(_)) if larp_gpu::dlssfg::xess_three_available() =>
+                "Enter/A para editar. Setas para escolher Off, 2x ou 3x experimental. Enter/A confirma. B cancela. Vale nesta sessao.",
+            (Target::FrameGeneration, Some(_)) => "Enter/A para editar. Setas para escolher Off ou 2x. XeSS 3x indisponivel nesta sessao.",
             (Target::FrameGenerator, Some(_)) => "The launcher selects the frame generator when the game starts.",
             _ => setting_about(o.def),
         };

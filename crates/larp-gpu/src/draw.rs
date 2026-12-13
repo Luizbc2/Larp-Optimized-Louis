@@ -39,7 +39,7 @@ enum Root {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct VertexView {
     address: u64,
     size: u32,
@@ -47,7 +47,7 @@ pub(crate) struct VertexView {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct IndexView {
     address: u64,
     size: u32,
@@ -426,6 +426,8 @@ pub(crate) struct State {
     views: Views,
     /// What the host list has: pipeline, root signature, heaps.
     host_pipeline: usize,
+    /// The PSOs held by this state on the current recording of the host list.
+    kept_pipelines: (u64, crate::host::FastSet<usize>),
     /// Graphics, compute.
     host_roots: [usize; 2],
     /// The root arguments the host list has under those root signatures.
@@ -1046,6 +1048,44 @@ impl Reads<'_> {
     fn has(&self, k: u32) -> bool {
         self.names(k) || self.picks.binary_search(&k).is_ok()
     }
+}
+
+impl Built {
+    // VODKA standing-table fast path. Do not bypass Half/byte views, indirect
+    // selects, a moved slot, a write, or an entry that still needs a refresh.
+    #[inline]
+    fn reusable(&self, key: (u64, u64, u64, usize, u64), now: Counts, reach: usize, bits: &[u64]) -> bool {
+        self.made
+            && (self.part, self.list, self.live, self.heap, self.writes) == key
+            && self.counts == now
+            && self.bytes.is_empty()
+            && self.found.is_empty()
+            && reach <= self.words.len()
+            && (self.owed == 0 || !self.owing.iter().zip(bits).any(|(a,b)| a & b != 0))
+    }
+}
+
+#[test]
+fn direct_tables_validate_all_epochs_and_pending_reads() {
+    let mut b = Built { made: true, part: 1, list: 2, live: 3, heap: 4, writes: 5,
+        words: vec![1, 2], owed: 1, owing: vec![2], ..Default::default() };
+    let key = (1, 2, 3, 4, 5);
+    let now = Counts::default();
+    assert!(b.reusable(key, now, 2, &[1]));
+    assert!(!b.reusable(key, now, 2, &[2]));
+    assert!(!b.reusable(key, now, 3, &[1]));
+    for stale in [(0,2,3,4,5), (1,0,3,4,5), (1,2,0,4,5), (1,2,3,0,5), (1,2,3,4,0)] {
+        assert!(!b.reusable(stale, now, 2, &[1]));
+    }
+    for stale in [Counts { moved: 1, ..now }, Counts { buffers: 1, ..now },
+        Counts { textures: 1, ..now }, Counts { objects: 1, ..now }] {
+        assert!(!b.reusable(key, stale, 2, &[1]));
+    }
+    b.bytes.push(0);
+    assert!(!b.reusable(key, now, 2, &[1]));
+    b.bytes.clear();
+    b.made = false;
+    assert!(!b.reusable(key, now, 2, &[1]));
 }
 
 /// The view table a root parameter has, as the title last bound it there:
@@ -2346,6 +2386,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             views,
             host_pipeline,
+            kept_pipelines,
             host_roots,
             sent: _,
             host_heaps,
@@ -2406,6 +2447,8 @@ impl State {
         #[cfg(feature = "diagnostics")]
         views.reuse();
         *host_pipeline = 0;
+        kept_pipelines.0 = 0;
+        kept_pipelines.1.reuse();
         *host_roots = [0; 2];
         *host_heaps = [0; 2];
         *heap_tables = [(0, [0; 2], 0); 2];
@@ -2658,24 +2701,30 @@ impl State {
     }
 
     pub(crate) fn set_vertex_buffers(&mut self, start: u32, views: &[VertexView]) {
-        self.input_vertex = None;
-        for (i, v) in views.iter().enumerate() {
-            if let Some(slot) = self.vertex.get_mut(start as usize + i) {
-                *slot = *v;
+        for (slot, &view) in self.vertex.iter_mut().skip(start as usize).zip(views) {
+            if *slot != view {
+                *slot = view;
+                self.input_vertex = None;
             }
         }
     }
 
     pub(crate) fn clear_vertex_buffers(&mut self, start: u32, count: u32) {
-        self.input_vertex = None;
+        let empty = VertexView::default();
         for slot in self.vertex.iter_mut().skip(start as usize).take(count as usize) {
-            *slot = VertexView::default();
+            if *slot != empty {
+                *slot = empty;
+                self.input_vertex = None;
+            }
         }
     }
 
     pub(crate) fn set_index_buffer(&mut self, view: Option<&IndexView>) {
-        self.input_index = None;
-        self.index = view.copied().unwrap_or_default();
+        let view = view.copied().unwrap_or_default();
+        if self.index != view {
+            self.index = view;
+            self.input_index = None;
+        }
     }
 
     /// Render targets and depth, set on the host list at once.
@@ -3311,12 +3360,21 @@ impl State {
         });
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
-        if self.host_pipeline != p.pso.as_raw() as usize {
+        let pso = p.pso.as_raw() as usize;
+        if self.host_pipeline != pso {
             // SAFETY: an open list and a live pipeline.
             unsafe { l.SetPipelineState(&p.pso) };
-            self.host_pipeline = p.pso.as_raw() as usize;
+            self.host_pipeline = pso;
             // The title may release the pipeline before it submits the list.
-            list.keep_pipeline(p);
+            let (id, kept) = &mut self.kept_pipelines;
+            let list_id = list.id();
+            if *id != list_id {
+                *id = list_id;
+                kept.clear();
+            }
+            if kept.insert(pso) {
+                list.keep_pipeline(p);
+            }
         }
         for stage in &p.stages {
             let t = stage.translated();
@@ -3908,7 +3966,7 @@ impl State {
             let swept = (n >= named)
                 .then(|| (host.buffer_changed(index), crate::descriptor::stage::seq(), crate::descriptor::ended_count()));
             let handle = heap.handle(index);
-            let view = handle.and_then(|handle| host.mirror(index, handle, true));
+            let view = handle.and_then(|handle| host.mirror_by(index, handle, crate::descriptor::host::By::HeapPass));
             let now = match (&view, handle) {
                 (Some(view), Some(handle)) => {
                     // Every 64 views while the device lives (a cheap query).
@@ -4003,24 +4061,12 @@ impl State {
         // the garbage ended runs (the card stopped answering 14-90 frames
         // into the opening cutscene; with every frame it ran on). The pass
         // costs some 30 ms a frame this way.
-        static WHOLE: std::sync::Mutex<Option<crate::host::FastMap<usize, u64>>> = std::sync::Mutex::new(None);
-        let mut whole = WHOLE.lock().unwrap_or_else(|e| e.into_inner());
-        let whole = whole.get_or_insert_with(Default::default);
+        static REFRESH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _refresh = REFRESH.lock().unwrap_or_else(|e| e.into_inner());
         for (shadow, from, to) in &spans {
-            if shadow.unwatched() {
-                // By the copy's number: a copy made where one let go was
-                // (`shadow::let_go_idle`) has never been refreshed.
-                let key = shadow.id() as usize;
-                // At most one whole refresh of it a frame.
-                const EVERY: u64 = 1;
-                match whole.get(&key) {
-                    Some(&last) if frame < last + EVERY => continue,
-                    _ => {
-                        whole.insert(key, frame);
-                    }
-                }
+            if shadow.needs_heap_refresh(frame) {
+                shadow.refresh(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
             }
-            shadow.refresh(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
         }
         HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
         HEAP_PASS_VIEWS[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
@@ -5290,6 +5336,20 @@ impl State {
                 Described::Transient(_) => At::Slot(slot),
                 Described::Persistent(i) => At::Persistent(i),
             };
+            #[cfg(not(feature = "diagnostics"))]
+            if table_plan.indexed.is_empty() && table_plan.halves.is_empty() && table_plan.half_dwords.is_empty() {
+                let (existing, writes) = match at {
+                    At::Slot(s) => (Some(&self.table_slots[usize::from(compute)][usize::from(s)].built), 0),
+                    At::Persistent(i) => (self.persistent.get(&i), crate::tablefill::writes(i)),
+                };
+                if let Some(b) = existing && b.reusable(
+                    (self.part, list.id(), self.live.serial(), heap_key, writes),
+                    now, table_plan.named.len(), &table_plan.named_bits,
+                ) {
+                    starts.push(Placed { slot, source: Source::Table(at), len: b.words.len(), chunk: b.chunk, offset: b.offset });
+                    continue;
+                }
+            }
             // The entries the stage reads beside those it names: those it
             // selects by a root constant, those it moves halves through (a
             // range of several views names only its first).
@@ -5418,6 +5478,16 @@ impl State {
                     (p.chunk, p.offset) = (chunk, offset + start as u64 * 4);
                 }
             }
+        }
+        // A single placement cannot straddle scratch chunks.
+        #[cfg(not(feature = "diagnostics"))]
+        if let [p] = starts.as_slice()
+            && let Some(&view) = self.list_views.get(&(heap_key, p.chunk))
+        {
+            if !lone {
+                made.push((p.slot, (p.offset * 8) as u32));
+            }
+            return Some(host.gpu_handle(view));
         }
         // One chunk: that of the stage's own lists, written just now, else
         // that of the first table's list. Lists elsewhere are copied into
@@ -5898,7 +5968,7 @@ impl State {
     ) -> Option<(usize, u64, *mut u32)> {
         // (The chunk's buffer is lent for this call, not counted: the list
         // holds the chunk until its reset, `HostList::scratch_view`.)
-        let Some((buffer, offset, _, to)) = list.scratch_view(n as u64 * 4) else {
+        let Some((buffer, offset, to)) = list.scratch_words(n) else {
             once!("draw: dropped, no scratch memory for a stage's table lists");
             return None;
         };
@@ -5910,7 +5980,7 @@ impl State {
             host.raw_at(view, &buffer, 0, width);
             self.list_views.insert((heap_key, chunk), view);
         }
-        Some((chunk, offset, to.cast()))
+        Some((chunk, offset, to))
     }
 
     /// `words` written into `list`'s scratch memory ([`State::place`]):
@@ -6064,16 +6134,17 @@ impl State {
                     let texture = crate::descriptor::host::is_texture_view(taken.view());
                     // (A view whose making noted something is made
                     // readable at every use: the note is counted so.)
-                    if !n.is_some_and(|n| self.seen.ready(list, n, kind, texture).is_some())
+                    let mut ready = n.and_then(|n| self.seen.ready(list, n, kind, texture));
+                    if ready.is_none()
                         && let Some(steady) = after(taken.view(), Some(&taken))
                         && let Some(n) = n
                         && why == 0
                     {
                         self.seen.made_ready(list, n, steady);
+                        ready = self.seen.ready(list, n, kind, texture);
                     }
                     // Owed at its next read unless the list's bits say the
                     // slot is ready for the kind.
-                    let ready = n.and_then(|n| self.seen.ready(list, n, kind, texture));
                     count(staged_kind);
                     as_constants();
                     let lasts = ready.unwrap_or(Lasts::Counts);
@@ -7555,6 +7626,29 @@ fn rects_eq(a: &[RECT], b: &[RECT]) -> bool {
 #[cfg(test)]
 mod fixed_state_tests {
     use super::*;
+
+    #[test]
+    fn identical_input_views_keep_the_cached_bindings() {
+        let mut state = State::default();
+        let vertex = VertexView { address: 0x1000, size: 64, stride: 16 };
+        let index = IndexView { address: 0x2000, size: 64, format: 57 };
+        state.set_vertex_buffers(2, &[vertex]);
+        state.set_index_buffer(Some(&index));
+        let key = ((1, 2), 3, 4, 1 << 2);
+        state.input_vertex = Some(key);
+        state.input_index = Some(key);
+
+        state.set_vertex_buffers(2, &[vertex]);
+        state.clear_vertex_buffers(3, 1);
+        state.set_index_buffer(Some(&index));
+        assert_eq!(state.input_vertex, Some(key));
+        assert_eq!(state.input_index, Some(key));
+
+        state.clear_vertex_buffers(2, 1);
+        state.set_index_buffer(Some(&IndexView { format: 42, ..index }));
+        assert_eq!(state.input_vertex, None);
+        assert_eq!(state.input_index, None);
+    }
 
     #[test]
     #[ignore = "requires a D3D12 GPU"]

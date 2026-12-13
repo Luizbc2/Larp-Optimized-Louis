@@ -1,92 +1,147 @@
-param([string]$GameDir, [switch]$Check, [switch]$ConfigureOnly)
+[CmdletBinding()]
+param(
+    [string]$GameDir,
+    [string]$ConfigPath,
+    [switch]$ConfigureOnly,
+    [switch]$BenchmarkFrames,
+    [switch]$Diagnostics,
+    [switch]$ExperimentalXeSS,
+    [switch]$Check
+)
 $ErrorActionPreference = 'Stop'
 $bin = $PSScriptRoot
 $root = Split-Path -Parent $bin
-$gamePathFile = Join-Path $root 'game-dir.txt'
+$configGame = Join-Path $root 'game-dir.txt'
 
-if (!$GameDir -and (Test-Path -LiteralPath $gamePathFile -PathType Leaf)) {
-    $GameDir = (Get-Content -LiteralPath $gamePathFile -TotalCount 1).Trim()
+if (!$GameDir -and (Test-Path -LiteralPath $configGame -PathType Leaf)) {
+    $GameDir = (Get-Content -LiteralPath $configGame -TotalCount 1).Trim()
 }
-if (!$GameDir -and !$Check) {
-    $GameDir = Read-Host 'Folder containing game_scarlett_master.exe'
-}
+if (!$GameDir -and !$Check) { $GameDir = Read-Host 'Folder containing game_scarlett_master.exe' }
 if (!$GameDir) { throw 'Use -GameDir or set the path in game-dir.txt.' }
 $gameFolder = Get-Item -LiteralPath $GameDir.Trim('"')
 $title = Join-Path $gameFolder.FullName 'game_scarlett_master.exe'
 if (!$gameFolder.PSIsContainer -or !(Test-Path -LiteralPath $title -PathType Leaf)) {
     throw "Game executable missing: $title"
 }
-if ($ConfigureOnly) {
-    Set-Content -LiteralPath $gamePathFile -Value $gameFolder.FullName -Encoding UTF8
-    exit 0
+if (!$Check -and ($ConfigureOnly -or !(Test-Path -LiteralPath $configGame -PathType Leaf))) {
+    Set-Content -LiteralPath $configGame -Value $gameFolder.FullName -Encoding UTF8
+}
+if ($ConfigureOnly) { exit 0 }
+if ($ExperimentalXeSS -and !$Check) {
+    Write-Warning 'AMD 3x changes XeSS in memory. Use only with separate permission from Intel. See README.md.'
+    if ((Read-Host 'Authorized for this experiment? Type YES to continue') -cne 'YES') { exit 0 }
 }
 
 $exe = Join-Path $bin 'larp-louis.exe'
 $shaderDir = Join-Path $bin 'shader-replace'
 $fsrDir = Join-Path $bin 'fsr'
 $xessDir = Join-Path $bin 'xess'
+if (!$Check) { & (Join-Path $bin 'prepare-runtime.ps1') }
 foreach ($file in $exe, (Join-Path $bin 'D3D12/D3D12Core.dll'), (Join-Path $bin 'SDL3.dll'),
-    (Join-Path $fsrDir 'amd_fidelityfx_loader_dx12.dll'), (Join-Path $fsrDir 'amd_fidelityfx_upscaler_dx12.dll')) {
-    if (!(Test-Path -LiteralPath $file -PathType Leaf)) {
-        throw "Missing runtime file $file. Extract the overlay into a LARP AMD 4.6 runtime."
-    }
+    (Join-Path $fsrDir 'amd_fidelityfx_loader_dx12.dll'), (Join-Path $fsrDir 'amd_fidelityfx_upscaler_dx12.dll'),
+    (Join-Path $xessDir 'libxess_fg.dll'), (Join-Path $xessDir 'libxell.dll')) {
+    if (!(Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing runtime file $file" }
 }
 if (!(Test-Path -LiteralPath $shaderDir -PathType Container)) { throw "Missing shader replacements: $shaderDir" }
 
-$xeFiles = 'libxess_fg.dll', 'libxell.dll'
-$xeMissing = @($xeFiles | Where-Object { !(Test-Path -LiteralPath (Join-Path $xessDir $_) -PathType Leaf) })
-if ($Check) {
-    Write-Output "profile=series-s | backend=DirectX12 | xess_fg=2 | output=1920x1080 | missing_xess=$($xeMissing.Count)"
-    Write-Output "executable=$exe | game=$title"
-    exit 0
+$vars = [ordered]@{
+    LARP_CACHE_DIR = Join-Path $root 'cache'
+    LARP_DATA_DIR = Join-Path $root 'data'
+    LARP_FSR_PATH = $fsrDir
+    LARP_XESS_PATH = $xessDir
+    LARP_SHADER_REPLACE = $shaderDir
+    LARP_FSR_FG_PROXY = '0'
+    LARP_XESS_FG = '2'
+    LARP_XESS_3X = $(if ($ExperimentalXeSS) { '1' } else { '0' })
+    LARP_ADAPT_TEXTURE_RADIUS = '1'
+    LARP_KEPT_MIPS_MB = '512'
+    LARP_FED_MAPPED = '1'
+    LARP_NO_TEARING = '1'
+    LARP_D3D12_BACKGROUND = '0'
+    LARP_PRELOAD_THREADS = '4'
+    LARP_PIPELINE_HOLD = 'all'
+    LARP_PIPELINE_BACKGROUND_THREADS = '1'
+    LARP_PIPELINE_SPREAD = '1'
+    LARP_PIPELINE_WAIT_MS = '6'
+    LARP_CITY_PIPELINES = '1'
+    LARP_DSTORAGE_ORDER = 'oldest'
+    LARP_GPU_DETILE = '1'
+    LARP_MIP_AHEAD = '1'
+    LARP_UPLOAD_ARENA_SHARED = '1'
+    LARP_CARD_TIMES = '0'
+    LARP_LOG = 'info'
 }
-if ($xeMissing.Count) {
-    $temp = Join-Path ([IO.Path]::GetTempPath()) ("louis-xess-" + [Guid]::NewGuid().ToString('N'))
-    New-Item -ItemType Directory -Path $temp | Out-Null
-    try {
-        $zip = Join-Path $temp 'xess.zip'
-        $sdk = Join-Path $temp 'sdk'
-        $url = 'https://github.com/intel/xess/releases/download/v3.0.2/XeSS_SDK_3.0.2.zip'
-        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-        Write-Host 'Downloading XeSS SDK 3.0.2 from Intel.'
-        Invoke-WebRequest -UseBasicParsing $url -OutFile $zip -TimeoutSec 900
-        $expected = '88B8A373F30E33F3558A77A93E634F11B8132FC3047EA1A8EDEEAD32B8471990'
-        if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne $expected) { throw 'XeSS SDK checksum mismatch.' }
-        Expand-Archive -LiteralPath $zip -DestinationPath $sdk
-        New-Item -ItemType Directory -Path $xessDir -Force | Out-Null
-        foreach ($file in $xeFiles) { Copy-Item -LiteralPath (Join-Path $sdk "bin\$file") -Destination $xessDir -Force }
-        Copy-Item -LiteralPath (Join-Path $sdk 'LICENSE.txt') -Destination (Join-Path $xessDir 'LICENSE-XeSS.txt') -Force
-    } finally {
-        if ((Resolve-Path -LiteralPath $temp).ProviderPath -eq $temp) { Remove-Item -LiteralPath $temp -Recurse -Force }
-    }
+$computeDir = Join-Path $bin 'rdna2-compute-r16'
+if (Test-Path -LiteralPath $computeDir -PathType Container) { $vars['LARP_RDNA2_COMPUTE_PATH'] = $computeDir }
+if ($Diagnostics) {
+    $vars['LARP_CARD_TIMES'] = 'queues'
+    $vars['LARP_LOG'] = 'info,larp_gpu::hostmem=debug,larp_gpu::cardmem=debug'
 }
 
-Set-Content -LiteralPath $gamePathFile -Value $gameFolder.FullName -Encoding UTF8
-Get-ChildItem Env:LARP_* | ForEach-Object { Remove-Item "Env:$($_.Name)" }
-$env:LARP_CACHE_DIR = Join-Path $root 'cache'
-$env:LARP_DATA_DIR = Join-Path $root 'data'
-$env:LARP_FSR_PATH = $fsrDir
-$env:LARP_XESS_PATH = $xessDir
-$env:LARP_SHADER_REPLACE = $shaderDir
-$env:LARP_XESS_FG = '2'
-$env:LARP_FRAME_GENERATION = 'off'
-$env:LARP_FSR_FG_PROXY = '0'
-$env:LARP_PIPELINE_HOLD = 'all'
-$env:LARP_CITY_PIPELINES = '1'
-$env:LARP_PRESENT_SIZE = '1920x1080'
-$env:LARP_TEXTURE_DETAIL = 'full'
-$env:LARP_ADAPT_TEXTURE_RADIUS = '1'
-$env:LARP_KEPT_MIPS_MB = '512'
-$env:LARP_FED_MAPPED = '1'
-$env:LARP_NO_TEARING = '1'
-$env:LARP_KEEP_GAME_TAA = '1'
-$env:LARP_CARD_TIMES = 'queues'
-$env:LARP_PRELOAD_THREADS = '4'
-$env:LARP_DSTORAGE_ORDER = 'oldest'
+# Picture options belong to the game's settings file and the F10 menu.
+# Keep reading older JSON files while dropping their picture overrides.
+$legacyPictureKeys = @(
+    'LARP_FRAME_RATE','LARP_PRESENT_SIZE','LARP_RESOLUTION','LARP_UPSCALER','LARP_UPSCALER_SCALE',
+    'LARP_SHARPENING','LARP_TEXTURE_DETAIL','LARP_KEEP_GAME_TAA','LARP_LOD_SCALE','LARP_MOTION_BLUR',
+    'LARP_FRAME_GENERATION'
+)
+$allowed = @{
+    LARP_PROMPTS = '^(auto|xbox|playstation|keys)$'
+    LARP_GPU_DETILE = '^[01]$'
+    LARP_MIP_AHEAD = '^[01]$'
+    LARP_UPLOAD_ARENA_SHARED = '^[01]$'
+    LARP_PIPELINE_HOLD = '^(all|drawn)$'; LARP_PIPELINE_SPREAD = '^[01]$'
+    LARP_PIPELINE_WAIT_MS = '^(0|[1-9]\d{0,2})$'
+    LARP_CITY_PIPELINES = '^[01]$'; LARP_ADAPT_TEXTURE_RADIUS = '^[01]$'
+    LARP_KEPT_MIPS_MB = '^\d{1,5}$'; LARP_FED_MAPPED = '^[01]$'
+    LARP_DSTORAGE_WORKERS = '^([1-9]|[1-5]\d|6[0-4])$'
+    LARP_DSTORAGE_FILE_READS = '^([1-9]|[1-5]\d|6[0-4])$'
+    LARP_DSTORAGE_STAGING_MB = '^[1-9]\d{0,3}$'; LARP_DSTORAGE_ORDER = '^(oldest|newest)$'
+    LARP_OWNERLESS_VIEWS = '^[1-9]\d{0,7}$'; LARP_MEMORY_ORPHANS = '^[01]$'
+    LARP_KEEP_DRAWN = '^[01]$'; LARP_D3D12_BACKGROUND = '^[01]$'
+    LARP_PRELOAD_THREADS = '^([1-9]|[12]\d|3[0-2])$'
+}
+if (!$ConfigPath) { $ConfigPath = Join-Path $root 'louis-v2.json' }
+if (Test-Path -LiteralPath $ConfigPath -PathType Leaf) {
+    $config = Get-Content -Raw -LiteralPath $ConfigPath | ConvertFrom-Json
+    foreach ($property in $config.PSObject.Properties) {
+        $key = $property.Name.ToUpperInvariant()
+        if ($key -in $legacyPictureKeys) {
+            Write-Verbose "Picture option $key is now controlled by the F10 menu."
+            continue
+        }
+        $value = [string]$property.Value
+        if ($key -eq 'LARP_DSTORAGE_SEED_CACHE') {
+            if ($value -and (Test-Path -LiteralPath $value -PathType Container)) {
+                $vars[$key] = (Get-Item -LiteralPath $value).FullName
+            }
+            continue
+        }
+        if (!$allowed.ContainsKey($key) -or $value -notmatch $allowed[$key]) { throw "Invalid tuning override: $key" }
+        $vars[$key] = $value.ToLowerInvariant()
+    }
+} elseif ($PSBoundParameters.ContainsKey('ConfigPath')) {
+    throw "Configuration file missing: $ConfigPath"
+}
+
+$manifest = [ordered]@{
+    console = 'series-s'
+    frameGeneration = 'XeSS 2x'
+    gpu = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Select-Object Name, DriverVersion)
+    executable = $exe
+    environment = $vars
+}
+if ($Check) {
+    $manifest | ConvertTo-Json -Depth 5
+    exit 0
+}
 
 $logs = Join-Path $root 'logs'
 New-Item -ItemType Directory -Path $logs -Force | Out-Null
-$profile = @{}
+$session = (Get-Date -Format 'yyyyMMdd-HHmmss') + '-' + [Guid]::NewGuid().ToString('N').Substring(0, 8)
+$log = Join-Path $logs "louis-$session.log"
+if ($BenchmarkFrames) { $vars['LARP_XESS_BASE_CSV'] = Join-Path $logs "base-$session.csv" }
+$hints = @{}
 $recent = Get-ChildItem -LiteralPath $logs -File -Filter 'louis-*.log.err' |
     Sort-Object LastWriteTime -Descending | Select-Object -First 12
 foreach ($file in $recent) {
@@ -95,21 +150,30 @@ foreach ($file in $recent) {
         $wait = [regex]::Match($line, 'ms=(\d+).*lasting=false.*shaders=\[([^\]]+)\]')
         $key = [regex]::Match($line, 'pipeline="?([a-f0-9]{32})')
         if (!$wait.Success -or !$key.Success) { continue }
-        $shaders = $wait.Groups[2].Value
-        $geometry = [regex]::Match($shaders, '(mesh|vertex) ([a-f0-9]{16})')
+        $geometry = [regex]::Match($wait.Groups[2].Value, '(mesh|vertex) ([a-f0-9]{16})')
         if (!$geometry.Success) { continue }
-        $pixel = [regex]::Match($shaders, 'pixel ([a-f0-9]{16})')
+        $pixel = [regex]::Match($wait.Groups[2].Value, 'pixel ([a-f0-9]{16})')
         $pixelHash = if ($pixel.Success) { $pixel.Groups[1].Value } else { '-' }
-        $id = @($geometry.Groups[1].Value, $geometry.Groups[2].Value, $pixelHash, $key.Groups[1].Value) -join '|'
+        $signature = @($geometry.Groups[1].Value, $geometry.Groups[2].Value, $pixelHash, $key.Groups[1].Value) -join '|'
         $ms = [int]$wait.Groups[1].Value
-        if (!$profile.ContainsKey($id) -or $ms -gt $profile[$id]) { $profile[$id] = $ms }
+        if (!$hints.ContainsKey($signature) -or $ms -gt $hints[$signature]) { $hints[$signature] = $ms }
     }
 }
-$hintRows = $profile.GetEnumerator() | Sort-Object Value -Descending | Select-Object -First 32 |
+$hintRows = $hints.GetEnumerator() | Sort-Object Value -Descending | Select-Object -First 32 |
     ForEach-Object { '{0}|{1}' -f $_.Value, $_.Key }
-$env:LARP_CITY_HOT_PIPELINES = $hintRows -join ','
-$log = Join-Path $logs ("louis-" + (Get-Date -Format 'yyyyMMdd-HHmmss-fff') + ".log")
-Write-Host "Session log: $log"
-$arguments = @('run', ('"{0}"' -f $title), '--execute', '--console', 'series-s', '--', '-skipToIIS')
-$process = Start-Process -FilePath $exe -ArgumentList $arguments -WorkingDirectory $root -NoNewWindow -PassThru -Wait -RedirectStandardOutput $log -RedirectStandardError "$log.err"
+if ($hintRows) { $vars['LARP_CITY_HOT_PIPELINES'] = $hintRows -join ',' }
+$manifest | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath "$log.json" -Encoding UTF8
+
+$previous = @(Get-ChildItem Env:LARP_*)
+try {
+    foreach ($entry in $previous) { [Environment]::SetEnvironmentVariable($entry.Name, $null, 'Process') }
+    foreach ($key in $vars.Keys) { [Environment]::SetEnvironmentVariable($key, $vars[$key], 'Process') }
+    Write-Host "Session log: $log"
+    $arguments = @('run', ('"{0}"' -f $title), '--execute', '--console', 'series-s', '--', '-skipToIIS')
+    $process = Start-Process -FilePath $exe -ArgumentList $arguments -WorkingDirectory $root -NoNewWindow -PassThru -Wait -RedirectStandardOutput $log -RedirectStandardError "$log.err"
+} finally {
+    foreach ($key in $vars.Keys) { [Environment]::SetEnvironmentVariable($key, $null, 'Process') }
+    foreach ($entry in $previous) { [Environment]::SetEnvironmentVariable($entry.Name, $entry.Value, 'Process') }
+}
+if ($process.ExitCode -ne 0) { Write-Warning "LARP exited with code $($process.ExitCode). See $log.err" }
 exit $process.ExitCode

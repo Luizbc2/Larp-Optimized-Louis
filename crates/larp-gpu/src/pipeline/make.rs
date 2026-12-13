@@ -53,6 +53,8 @@ pub(crate) struct Pending {
     key: String,
     /// The frame a draw or dispatch first asked for it in ([`first_ask`]).
     asked: AtomicU64,
+    /// One plus the frame in which a non-lasting draw first missed the wait budget.
+    budget_missed: AtomicU64,
     /// A list bound this graphics pipeline ahead of its first draw.
     prefetched: AtomicBool,
     /// It was made with nothing asking for it and released
@@ -89,6 +91,7 @@ impl Pending {
             made: OnceLock::new(),
             key,
             asked: AtomicU64::new(u64::MAX),
+            budget_missed: AtomicU64::new(0),
             prefetched: AtomicBool::new(false),
             warmed: AtomicBool::new(false),
             extra_mesh: AtomicBool::new(false),
@@ -111,6 +114,7 @@ impl Pending {
             made: OnceLock::new(),
             key: quad_key(&base.key),
             asked: AtomicU64::new(u64::MAX),
+            budget_missed: AtomicU64::new(0),
             prefetched: AtomicBool::new(false),
             warmed: AtomicBool::new(false),
             extra_mesh: AtomicBool::new(false),
@@ -643,6 +647,11 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
     }
     if p.made.get().is_none() {
+        let frame_stamp = frame.saturating_add(1);
+        let missed = p.budget_missed.load(Ordering::Relaxed);
+        if missed >= frame_stamp {
+            return p.made.get()?.as_ref();
+        }
         start(p, REQUESTED);
         let in_world = city::enabled() && city::established_world() && !holding_input();
         if in_world && p.base.as_ref().is_some_and(|base| base.made.get().is_some_and(Option::is_some)) {
@@ -655,10 +664,14 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         let mesh_budget = in_world && city::use_budget(
             in_world, p.warmed.load(Ordering::Relaxed), p.shaders.iter().any(|s| s.stage == "mesh"), lasting,
         );
-        if !lasting
-            && let Some(budget) = pipeline_wait_budget().or(mesh_budget.then_some(city::WAIT_BUDGET))
+        if missed == 0 && !lasting
+            && let Some(budget) =
+                in_world.then(pipeline_wait_budget).flatten().or(mesh_budget.then_some(city::WAIT_BUDGET))
         {
             wait_budgeted(p, frame, budget);
+            if p.made.get().is_none() {
+                p.budget_missed.fetch_max(frame_stamp, Ordering::Relaxed);
+            }
             if mesh_budget {
                 city::budget_result(p.made.get().is_none());
             }
@@ -1614,11 +1627,36 @@ struct Queue {
     queued: VecDeque<Arc<Pending>>,
     requested: VecDeque<Arc<Pending>>,
     prefetched: VecDeque<Arc<Pending>>,
+    compiling: [Option<smallvec::SmallVec<[usize; 8]>>; 32],
 }
 
 /// The first entry of `lane` that still stands at `state`, taken off it.
 fn take_at(lane: &mut VecDeque<Arc<Pending>>, state: u8) -> Option<Arc<Pending>> {
     std::iter::from_fn(|| lane.pop_front()).find(|p| p.queue_state.load(Ordering::Relaxed) == state)
+}
+
+fn stage_keys(pending: &Pending) -> impl Iterator<Item = usize> + '_ {
+    pending.shaders.iter().map(|shader| {
+        let variant = pending.base.is_some() && shader.stage == "pixel";
+        Arc::as_ptr(shader) as usize | usize::from(variant)
+    })
+}
+
+/// Prefer a nearby warmup job whose stages are not already being compiled.
+/// Draw requests and bind prefetches retain priority over warmup work.
+fn take_warmup(
+    lane: &mut VecDeque<Arc<Pending>>,
+    compiling: Option<&[Option<smallvec::SmallVec<[usize; 8]>>]>,
+) -> Option<Arc<Pending>> {
+    let Some(compiling) = compiling else { return take_at(lane, QUEUED) };
+    while lane.front().is_some_and(|p| p.queue_state.load(Ordering::Relaxed) != QUEUED) {
+        lane.pop_front();
+    }
+    let at = lane.iter().take(32).position(|p| {
+        p.queue_state.load(Ordering::Relaxed) == QUEUED
+            && stage_keys(p).all(|key| !compiling.iter().flatten().any(|keys| keys.contains(&key)))
+    });
+    lane.remove(at.unwrap_or(0))
 }
 
 impl Queue {
@@ -1628,6 +1666,7 @@ impl Queue {
             queued: VecDeque::new(),
             requested: VecDeque::new(),
             prefetched: VecDeque::new(),
+            compiling: [const { None }; 32],
         }
     }
 
@@ -1656,17 +1695,21 @@ impl Queue {
 
     /// The next to make, and whether it is of the rest (not asked for, not
     /// of the first lane); of the rest only if `rest`.
-    fn pop(&mut self, rest: bool) -> Option<(Arc<Pending>, bool)> {
+    fn pop(&mut self, rest: bool, worker: Option<usize>) -> Option<(Arc<Pending>, bool)> {
         // A requested entry can have been claimed by a title thread ([`claim`]);
         // a queued one can have been asked for since, and claimed.
+        let compiling = worker.map(|_| self.compiling.as_slice());
         let (p, of_rest) = match take_at(&mut self.requested, REQUESTED)
-            .or_else(|| take_at(&mut self.first, QUEUED))
+            .or_else(|| take_warmup(&mut self.first, compiling))
             .or_else(|| take_at(&mut self.prefetched, PREFETCH))
         {
             Some(p) => (p, false),
-            None if rest => (take_at(&mut self.queued, QUEUED)?, true),
+            None if rest => (take_warmup(&mut self.queued, compiling)?, true),
             None => return None,
         };
+        if let Some(worker) = worker {
+            self.compiling[worker] = Some(stage_keys(&p).collect());
+        }
         p.queue_state.store(MAKING, Ordering::Relaxed);
         Some((p, of_rest))
     }
@@ -1715,13 +1758,21 @@ fn enqueue(queue: &mut Queue, p: &Arc<Pending>, priority: u8, first: bool) {
 /// The next pipeline worker `index` of `workers` makes ([`role`]), and
 /// whether it is of the rest; `None` when the worker is to end.
 fn next(index: usize, workers: usize) -> Option<(Arc<Pending>, bool)> {
+    static SPREAD: OnceLock<bool> = OnceLock::new();
+    let spread = *SPREAD.get_or_init(|| std::env::var_os("LARP_PIPELINE_SPREAD").is_some_and(|v| v == "1"));
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    if spread { queue.compiling[index] = None; }
+    if index >= 2 && holding_input() {
+        drop(queue);
+        wait_for_startup_memory();
+        queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    }
     loop {
         let role = role(index, workers, background_workers(), DRAWN_RELEASED.load(Ordering::Relaxed));
         if role == Role::Leave {
             return None;
         }
-        if let Some(job) = queue.pop(role == Role::Any) {
+        if let Some(job) = queue.pop(role == Role::Any, spread.then_some(index)) {
             return Some(job);
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
@@ -1758,6 +1809,28 @@ fn worker_count() -> usize {
     let workers = if env_val.is_none() && larp_shader::emit::host_is_amd_now() { workers.min(8) } else { workers };
     tracing::info!(workers, "host pipeline workers: started");
     workers
+}
+
+/// Pause extra workers during startup before they take a job or hold the
+/// queue lock. The first two workers keep making pipelines under pressure.
+fn wait_for_startup_memory() {
+    static LIMITED: AtomicBool = AtomicBool::new(false);
+    static CHECKS: AtomicU64 = AtomicU64::new(0);
+    if !LIMITED.load(Ordering::Relaxed) && !CHECKS.fetch_add(1, Ordering::Relaxed).is_multiple_of(8) {
+        return;
+    }
+    while holding_input() {
+        let Some((physical, commit)) = crate::host::memory_headroom() else { return };
+        let previous = LIMITED.load(Ordering::Relaxed);
+        let limited = physical.min(commit) < if previous { 3 << 30 } else { 2 << 30 };
+        if LIMITED.swap(limited, Ordering::Relaxed) != limited {
+            tracing::info!(limited, physical_mib = physical >> 20, commit_mib = commit >> 20, "pipeline warmup memory pressure");
+        }
+        if !limited {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 /// Starts the workers ([`worker_count`]) on first use.
@@ -1883,8 +1956,8 @@ fn say_drained() {
 }
 
 /// Breakable-glass alpha prepass pixel shader that crashes AMD's `amdxc64`
-/// shader compiler on RX 9060 XT / 9070 XT (RDNA 3/4). Skipped automatically
-/// on AMD GPUs unless `LARP_AMD_GLASS_PREPASS=1`.
+/// shader compiler on RX 9060 XT / 9070 XT (RDNA 4). As in LARP AMD 4.7,
+/// keep it for known RDNA 2/3 chips, unless explicitly disabled.
 const AMD_GLASS_PREPASS: &str = "cad3ecfdcdcf2a7d";
 
 /// Shader hashes whose pipelines are skipped via `LARP_LEAVE_OUT=<hash>[,...]`.
@@ -1900,14 +1973,27 @@ fn leave_out() -> &'static [String] {
     })
 }
 
-fn amd_glass_left_out(shaders: &[Arc<Shader>]) -> bool {
-    static KEEP: OnceLock<bool> = OnceLock::new();
-    if *KEEP.get_or_init(|| std::env::var_os("LARP_AMD_GLASS_PREPASS").is_some_and(|v| v == "1")) {
-        return false;
+fn skip_glass(device: Option<u32>, setting: Option<&str>) -> bool {
+    use crate::amdgen::{AmdGen, generation};
+    match setting.map(str::trim) {
+        Some("1") => false,
+        Some("0") => true,
+        _ => !matches!(device.and_then(generation), Some(AmdGen::Rdna2 | AmdGen::Rdna3)),
     }
-    static IS_AMD: OnceLock<bool> = OnceLock::new();
-    let is_amd = *IS_AMD.get_or_init(|| crate::host::host().is_some_and(|h| h.is_amd()));
-    is_amd && shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(AMD_GLASS_PREPASS))
+}
+
+fn hide_amd_glass() -> bool {
+    static SKIP: OnceLock<bool> = OnceLock::new();
+    *SKIP.get_or_init(|| {
+        crate::host::host().is_some_and(|h| {
+            h.is_amd() && skip_glass(h.adapter_ids().map(|(_, id)| id),
+                std::env::var("LARP_AMD_GLASS_PREPASS").ok().as_deref())
+        })
+    })
+}
+
+fn amd_glass_left_out(shaders: &[Arc<Shader>]) -> bool {
+    hide_amd_glass() && shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(AMD_GLASS_PREPASS))
 }
 
 /// Mesh program at whose `DispatchMesh` AMD's RX 9000 driver loses the device
@@ -1993,8 +2079,7 @@ fn say_left_out() {
                 out.push(format!("{h} ({})", amd_leave_out_why(h)));
             }
         }
-        let glass_kept = std::env::var_os("LARP_AMD_GLASS_PREPASS").is_some_and(|v| v == "1");
-        if crate::host::host().is_some_and(|h| h.is_amd()) && !glass_kept {
+        if hide_amd_glass() {
             out.push(format!(
                 "{AMD_GLASS_PREPASS} (AMD amdxc64 breakable-glass prepass crash workaround, LARP_AMD_GLASS_PREPASS=1 keeps it)"
             ));
@@ -2039,6 +2124,16 @@ mod tests {
         assert_eq!(parse_wait_budget(Some("invalid")), None);
         assert_eq!(parse_wait_budget(Some("8")), Some(Duration::from_millis(8)));
         assert_eq!(parse_wait_budget(Some(" 12 ")), Some(Duration::from_millis(12)));
+    }
+
+    #[test]
+    fn glass_policy_for_radeon() {
+        assert!(!super::skip_glass(Some(0x73df), None));
+        assert!(!super::skip_glass(Some(0x744c), None));
+        assert!(super::skip_glass(Some(0x7550), None));
+        assert!(super::skip_glass(None, None));
+        assert!(super::skip_glass(Some(0x73df), Some("0")));
+        assert!(!super::skip_glass(Some(0x7550), Some("1")));
     }
 
     #[test]
@@ -2097,7 +2192,7 @@ mod tests {
     }
 
     fn drained(queue: &mut Queue, rest: bool) -> Vec<(String, bool)> {
-        std::iter::from_fn(|| queue.pop(rest)).map(|(p, of_rest)| (p.shaders[0].hash.clone(), of_rest)).collect()
+        std::iter::from_fn(|| queue.pop(rest, None)).map(|(p, of_rest)| (p.shaders[0].hash.clone(), of_rest)).collect()
     }
 
     fn named(list: &[(&str, bool)]) -> Vec<(String, bool)> {

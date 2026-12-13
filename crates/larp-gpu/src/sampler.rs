@@ -42,6 +42,10 @@ impl Fields {
             2 => 3,
             _ => u32::from(compares),
         };
+        // Improve oblique surfaces only for wrapped, already anisotropic
+        // material samplers. Preserve comparison, reduction and fixed-LOD paths.
+        let material = reduction == 0 && self.mip == 2 && self.max_lod > self.min_lod
+            && self.address[0] == 1 && self.address[1] == 1;
         let filter = if aniso {
             0x55
         } else {
@@ -54,7 +58,7 @@ impl Fields {
             AddressW: D3D12_TEXTURE_ADDRESS_MODE(self.address[2] as i32),
             MipLODBias: self.bias,
             MaxAnisotropy: if aniso {
-                self.anisotropy.clamp(1, 16)
+                self.anisotropy.clamp(if material { 4 } else { 1 }, 16)
             } else {
                 1
             },
@@ -71,6 +75,14 @@ impl Fields {
     }
 }
 
+// LARP AMD 4.7 (SousaTrashBin/larp 6827d49). The title already encodes
+// its upscaler offset in word 12. Do not add a second render-ratio offset.
+fn level_bias(first: f32, second: f32) -> f32 {
+    let finite = |v: f32| if v.is_finite() { v } else { 0.0 };
+    let bias = finite(first) + finite(second).clamp(-2.0, 31.0 / 16.0);
+    bias.clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX)
+}
+
 /// The console's sampler description (27 words): flags, magnification,
 /// minification, mip and depth filters, filter mode, three address modes,
 /// minimum and maximum LOD, LOD bias, secondary bias, anisotropy, its bias
@@ -85,10 +97,57 @@ pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
         address: [words[6], words[7], words[8]],
         min_lod: f(9),
         max_lod: f(10),
-        bias: f(11),
+        bias: level_bias(f(11), f(12)),
         anisotropy: words[13],
         compare: words[16],
         border: [f(17), f(18), f(19), f(20)],
     }
     .host()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn anisotropy_floor_only_affects_wrapped_materials() {
+        let mut w = [0; 27];
+        w[1] = 3;
+        w[2] = 3;
+        w[3] = 2;
+        w[6..9].fill(1);
+        w[10] = 10f32.to_bits();
+        w[13] = 2;
+        assert_eq!(console(&w).MaxAnisotropy, 4);
+        for (i, v) in [(3, 0), (5, 1), (6, 3), (7, 3), (10, 0), (16, 2)] {
+            let mut other = w;
+            other[i] = v;
+            assert_eq!(console(&other).MaxAnisotropy, 2);
+        }
+        w[13] = 8;
+        assert_eq!(console(&w).MaxAnisotropy, 8);
+        w[1..3].fill(1);
+        assert_eq!(console(&w).MaxAnisotropy, 1);
+    }
+
+    #[test]
+    fn fsr_bias_reaches_the_host_once() {
+        let mut words = [0; 27];
+        words[3] = 2;
+        words[10] = 12f32.to_bits();
+        words[11] = 0.25f32.to_bits();
+        assert_eq!(console(&words).MipLODBias, 0.25);
+        words[12] = (-1.585f32).to_bits();
+        assert_eq!(console(&words).MipLODBias, 0.25 - 1.585);
+        assert_eq!(console(&words).MaxLOD, 12.0);
+    }
+
+    #[test]
+    fn sampler_bias_stays_in_hardware_range() {
+        assert_eq!(level_bias(0.0, -9.0), -2.0);
+        assert_eq!(level_bias(f32::NAN, 9.0), 1.9375);
+        assert_eq!(level_bias(1.0, f32::INFINITY), 1.0);
+        assert_eq!(level_bias(16.0, 1.0), D3D12_MIP_LOD_BIAS_MAX);
+        assert_eq!(level_bias(-16.0, -1.0), D3D12_MIP_LOD_BIAS_MIN);
+    }
 }
